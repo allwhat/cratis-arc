@@ -1,0 +1,37 @@
+{
+    "extends": "../../../tsconfig.json",
+    "compilerOptions": {
+        "rootDir": ".",
+        "outDir": "dist/esm",
+        "paths": {
+            "@cratis/arc/*": [
+                "../Arc/dist/esm/*"
+            ],
+            "@cratis/arc.react/*": [
+                "../Arc.React/dist/esm/*"
+            ]
+        }
+    },
+    "references": [
+        {
+            "path": "../Arc"
+        },
+        {
+            "path": "../Arc.React"
+        }
+    ],
+    "files": [
+        "../../../test.d.ts",
+        "../../../global.d.ts"
+    ],
+    "include": [
+        "**/*.ts",
+        "**/*.tsx"
+    ],
+     "exclude": [
+        "dist",
+
+        "vite.config.mts",
+        "given.ts"
+    ]
+}

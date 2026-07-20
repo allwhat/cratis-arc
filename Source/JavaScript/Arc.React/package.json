@@ -1,0 +1,89 @@
+{
+    "name": "@cratis/arc.react",
+    "version": "1.0.0",
+    "description": "",
+    "author": "Cratis",
+    "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/Cratis/Arc.git"
+    },
+    "publishConfig": {
+        "access": "public"
+    },
+    "files": [
+        "dist",
+        "**/*.ts",
+        "**/*.tsx"
+    ],
+    "main": "dist/cjs/index.js",
+    "module": "dist/esm/index.js",
+    "types": "dist/esm/index.d.ts",
+    "exports": {
+        "./package.json": "./package.json",
+        ".": {
+            "types": "./dist/esm/index.d.ts",
+            "require": "./dist/cjs/index.js",
+            "import": "./dist/esm/index.js"
+        },
+        "./commands": {
+            "types": "./dist/esm/commands/index.d.ts",
+            "require": "./dist/cjs/commands/index.js",
+            "import": "./dist/esm/commands/index.js"
+        },
+        "./queries": {
+            "types": "./dist/esm/queries/index.d.ts",
+            "require": "./dist/cjs/queries/index.js",
+            "import": "./dist/esm/queries/index.js"
+        },
+        "./dialogs": {
+            "types": "./dist/esm/dialogs/index.d.ts",
+            "require": "./dist/cjs/dialogs/index.js",
+            "import": "./dist/esm/dialogs/index.js"
+        },
+        "./messaging": {
+            "types": "./dist/esm/messaging/index.d.ts",
+            "require": "./dist/cjs/messaging/index.js",
+            "import": "./dist/esm/messaging/index.js"
+        },
+        "./identity": {
+            "types": "./dist/esm/identity/index.d.ts",
+            "require": "./dist/cjs/identity/index.js",
+            "import": "./dist/esm/identity/index.js"
+        },
+        "./stories": {
+            "types": "./dist/esm/stories/index.d.ts",
+            "require": "./dist/cjs/stories/index.js",
+            "import": "./dist/esm/stories/index.js"
+        }
+    },
+    "scripts": {
+        "prepare": "yarn g:build",
+        "clean": "yarn g:clean",
+        "build": "yarn g:build",
+        "lint": "yarn g:lint",
+        "lint:ci": "yarn g:lint:ci",
+        "test": "yarn g:test",
+        "ci": "yarn g:ci",
+        "up": "yarn g:up",
+        "dev": "storybook dev -p 6006",
+        "build-storybook": "storybook build"
+    },
+    "dependencies": {
+        "@cratis/arc": "1.0.0",
+        "tsyringe": "^4.10.0"
+    },
+    "devDependencies": {
+        "@storybook/addon-links": "^10.4.1",
+        "@storybook/react": "^10.4.1",
+        "@storybook/react-vite": "^10.4.1",
+        "@vitejs/plugin-react": "^6.0.2",
+        "react": "^19.2.6",
+        "react-dom": "^19.2.6",
+        "storybook": "^10.4.1",
+        "vite": "^8.0.16"
+    },
+    "peerDependencies": {
+        "react": "^18.0.0 || ^19.0.0"
+    }
+}

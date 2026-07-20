@@ -1,0 +1,20 @@
+- name: Controller Based
+  href: controller-based/toc.yml
+- name: Model Bound
+  href: model-bound/toc.yml
+- name: Observable Query Demultiplexer
+  href: observable-query-demultiplexer.md
+- name: Query Health Endpoint
+  href: query-health.md
+- name: Use the HTTP QUERY method
+  href: using-the-http-query-method.md
+- name: Use Observable Queries with cURL
+  href: using-observable-queries-with-curl.md
+- name: Change Stream
+  href: change-stream.md
+- name: Query Pipeline
+  href: query-pipeline.md
+- name: Read Model Interception
+  href: read-model-interception.md
+- name: Validation
+  href: validation.md

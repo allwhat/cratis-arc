@@ -1,0 +1,10 @@
+- name: Commands
+  href: commands/toc.yml
+- name: Validation
+  href: validation/toc.yml
+- name: Queries
+  href: queries/toc.yml
+- name: Identity
+  href: identity.md
+- name: Messaging
+  href: messaging.md

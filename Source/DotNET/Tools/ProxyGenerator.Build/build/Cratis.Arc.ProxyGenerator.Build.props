@@ -1,0 +1,13 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" TreatAsLocalProperty="TaskFolder;TaskAssembly">
+    <PropertyGroup>
+        <CratisProxiesInputAssembly></CratisProxiesInputAssembly>
+        <CratisProxiesOutputPath></CratisProxiesOutputPath>
+        <CratisProxiesSegmentsToSkip></CratisProxiesSegmentsToSkip>
+        <CratisProxiesLibraryMode>false</CratisProxiesLibraryMode>
+        <CratisProxiesSkipOutputDeletion>true</CratisProxiesSkipOutputDeletion>
+        <CratisProxiesSkipCommandNameInRoute>false</CratisProxiesSkipCommandNameInRoute>
+        <CratisProxiesSkipQueryNameInRoute>false</CratisProxiesSkipQueryNameInRoute>
+        <CratisProxiesApiPrefix>api</CratisProxiesApiPrefix>
+        <CratisProxiesSkipFileIndexTracking>false</CratisProxiesSkipFileIndexTracking>
+    </PropertyGroup>
+</Project>

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <AssemblyName>Cratis.Arc</AssemblyName>
+        <RootNamespace>Cratis.Arc</RootNamespace>
+    </PropertyGroup>
+    <ItemGroup>
+        <InternalsVisibleTo Include="Cratis.Arc.Specs" />
+    </ItemGroup>
+    <ItemGroup>
+        <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    </ItemGroup>
+    <ItemGroup>
+        <PackageReference Include="Cratis.Metrics.Roslyn" />
+    </ItemGroup>
+    <ItemGroup>
+        <ProjectReference Include="..\Arc.Core\Arc.Core.csproj" />
+    </ItemGroup>
+</Project>

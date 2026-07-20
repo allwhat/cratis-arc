@@ -1,0 +1,22 @@
+- name: Arc
+  href: arc.md
+- name: Identity
+  href: identity.md
+- name: Dialogs
+  href: dialogs.md
+- name: Messaging
+  href: messaging.md
+- name: Commands
+  href: commands/toc.yml
+- name: CommandForm
+  href: command-form/toc.yml
+- name: Queries
+  href: queries/toc.yml
+- name: Vite Configuration
+  href: vite-configuration.md
+- name: Proxy Generation
+  href: proxy-generation.md
+- name: Story Components
+  href: stories/toc.yml
+- name: Storybook
+  href: storybook.mdx

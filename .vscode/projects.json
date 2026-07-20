@@ -1,0 +1,17 @@
+[
+    {
+        "name": "AspNetCore TestApp",
+        "path": "${workspaceFolder}/TestApps/AspNetCore",
+        "outputPath": "${workspaceFolder}/TestApps/AspNetCore/bin/Debug/net10.0/AspNetCore.dll"
+    },
+    {
+        "name": "Arc Core TestApp",
+        "path": "${workspaceFolder}/TestApps/ArcCore",
+        "outputPath": "${workspaceFolder}/TestApps/ArcCore/bin/Debug/net10.0/ArcCore.dll"
+    },
+    {
+        "name": "ProxyGenerator",
+        "path": "${workspaceFolder}/Source/DotNET/Tools/ProxyGenerator",
+        "outputPath": "${workspaceFolder}/Source/DotNET/Tools/ProxyGenerator/bin/Debug/net9.0/Cratis.Arc.ProxyGenerator.dll"
+    }
+]

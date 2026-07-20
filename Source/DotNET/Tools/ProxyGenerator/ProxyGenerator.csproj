@@ -1,0 +1,21 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <AssemblyName>Cratis.Arc.ProxyGenerator</AssemblyName>
+        <RootNamespace>Cratis.Arc.ProxyGenerator</RootNamespace>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <PackAsTool>true</PackAsTool>
+        <ToolCommandName>proxygenerator</ToolCommandName>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <EmbeddedResource Include="$(MSBuildThisFileDirectory)/Templates/**/*.hbs" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <PackageReference Include="handlebars.net" />
+        <PackageReference Include="Microsoft.Extensions.DependencyModel" />
+        <PackageReference Include="System.Reflection.MetadataLoadContext" />
+    </ItemGroup>
+</Project>

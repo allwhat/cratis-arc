@@ -1,0 +1,373 @@
+// Copyright (c) Cratis. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+
+import { Globals } from '../Globals';
+import { IObservableQueryHubConnection } from './IObservableQueryHubConnection';
+import { DataReceived } from './ObservableQueryConnection';
+import { HubConnectionKeepAlive } from './HubConnectionKeepAlive';
+import { IReconnectPolicy } from './IReconnectPolicy';
+import { ReconnectPolicy } from './ReconnectPolicy';
+import { QueryResult } from './QueryResult';
+import { HubMessage, HubMessageType, SubscriptionRequest } from './WebSocketHubConnection';
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+interface ActiveSubscription {
+    request: SubscriptionRequest;
+    callback: DataReceived<any>;
+}
+
+/**
+ * A multiplexed SSE hub connection that uses EventSource for server→client streaming
+ * and fetch POST requests for client→server subscribe/unsubscribe commands.
+ *
+ * Protocol:
+ * 1. Open EventSource to the SSE hub endpoint.
+ * 2. Server sends a {@link HubMessageType.Connected} message with the connection identifier.
+ * 3. Client sends POST to subscribe/unsubscribe endpoints using the connection identifier.
+ * 4. Server streams {@link HubMessageType.QueryResult} messages tagged with queryId.
+ * 5. When EventSource closes, server cleans up all subscriptions for this connection.
+ */
+export class ServerSentEventHubConnection implements IObservableQueryHubConnection {
+    private _eventSource?: EventSource;
+    private _connectionId?: string;
+    private _disconnected = false;
+    private _subscriptions: Map<string, ActiveSubscription> = new Map();
+    private _pendingSubscriptions: Map<string, ActiveSubscription> = new Map();
+    private _lastPongLatency: number = 0;
+    private _latencySamples: number[] = [];
+    private _connectTimeoutTimer?: ReturnType<typeof setTimeout>;
+    private readonly _keepAlive: HubConnectionKeepAlive;
+
+    /**
+     * Initializes a new instance of {@link ServerSentEventHubConnection}.
+     * @param {string} _sseUrl The SSE hub endpoint URL (e.g. `http://localhost:5000/.cratis/queries/sse`).
+     * @param {string} _subscribeUrl The subscribe POST endpoint URL.
+     * @param {string} _unsubscribeUrl The unsubscribe POST endpoint URL.
+     * @param {string} _microservice The microservice name to pass as a query argument.
+     * @param {number} keepAliveIntervalMs How long without any server message before the connection
+     *   is considered stale and a reconnect is forced (default: 30 000 ms).
+     * @param {number} connectTimeoutMs How long to wait for the {@link HubMessageType.Connected}
+     *   message after the HTTP connection opens before giving up and retrying (default: 15 000 ms).
+     * @param {IReconnectPolicy} _policy The reconnect policy to use (default: {@link ReconnectPolicy}).
+     */
+    constructor(
+        private readonly _sseUrl: string,
+        private readonly _subscribeUrl: string,
+        private readonly _unsubscribeUrl: string,
+        private readonly _microservice: string,
+        keepAliveIntervalMs: number = 30000,
+        private readonly _connectTimeoutMs: number = 15000,
+        private readonly _policy: IReconnectPolicy = new ReconnectPolicy()
+    ) {
+        // SSE is server→client only: the client cannot send pings. Instead we watch for
+        // inactivity — if the server stops sending messages (including its own keep-alive
+        // pings) for the entire idle threshold, the connection is stale and we reconnect.
+        //
+        // The idle threshold is set to 1.5× the check interval so the server's keep-alive
+        // ping (which fires on the same cadence) has time to arrive over the network before
+        // the client declares the connection dead. Without this tolerance the client's timer
+        // and the server's timer race — the client often fires first and reconnects
+        // unnecessarily.
+        const idleThresholdMs = Math.round(keepAliveIntervalMs * 1.5);
+        this._keepAlive = new HubConnectionKeepAlive(keepAliveIntervalMs, () => {
+            if (!this._disconnected && this._subscriptions.size > 0) {
+                console.warn(`SSE hub: no messages received for ${idleThresholdMs}ms, reconnecting '${this._sseUrl}'`);
+                this.reconnect();
+            }
+        }, idleThresholdMs);
+    }
+
+    /** @inheritdoc */
+    get queryCount(): number {
+        return this._subscriptions.size;
+    }
+
+    /** @inheritdoc */
+    get isConnected(): boolean {
+        return this._connectionId !== undefined && this._eventSource?.readyState === EventSource.OPEN;
+    }
+
+    /** @inheritdoc */
+    get lastPingLatency(): number {
+        return this._lastPongLatency;
+    }
+
+    /** @inheritdoc */
+    get averageLatency(): number {
+        if (this._latencySamples.length === 0) return 0;
+        return this._latencySamples.reduce((a, b) => a + b, 0) / this._latencySamples.length;
+    }
+
+    /** @inheritdoc */
+    subscribe(queryId: string, request: SubscriptionRequest, callback: DataReceived<any>): void {
+        const sub: ActiveSubscription = { request, callback };
+        this._subscriptions.set(queryId, sub);
+
+        this.ensureConnected();
+
+        if (this._connectionId) {
+            this.sendSubscribe(queryId, request);
+        } else {
+            // Not yet connected, queue for when Connected message arrives.
+            this._pendingSubscriptions.set(queryId, sub);
+        }
+    }
+
+    /** @inheritdoc */
+    unsubscribe(queryId: string): void {
+        this._subscriptions.delete(queryId);
+        this._pendingSubscriptions.delete(queryId);
+
+        if (this._connectionId) {
+            this.sendUnsubscribe(queryId);
+        }
+
+        if (this._subscriptions.size === 0) {
+            this.close();
+        }
+    }
+
+    /** @inheritdoc */
+    dispose(): void {
+        this._disconnected = true;
+        this._subscriptions.clear();
+        this._pendingSubscriptions.clear();
+        this._policy.cancel();
+        this._keepAlive.stop();
+        this.clearConnectTimeout();
+        this._eventSource?.close();
+        this._eventSource = undefined;
+        this._connectionId = undefined;
+    }
+
+    private ensureConnected(): void {
+        if (this._disconnected) {
+            this._disconnected = false;
+        }
+
+        if (this._eventSource && this._eventSource.readyState !== EventSource.CLOSED) {
+            return;
+        }
+
+        this.openEventSource();
+    }
+
+    private close(): void {
+        this._disconnected = true;
+        this._policy.cancel();
+        this._keepAlive.stop();
+        this.clearConnectTimeout();
+        if (this._eventSource) {
+            // Detach all handlers BEFORE closing so that the async onerror / onmessage
+            // events that fire after close() cannot observe the new _disconnected=false
+            // state set by an immediately following ensureConnected() call. Without this,
+            // a stale onerror triggers an unintended reconnect with exponential back-off.
+            this._eventSource.onopen = null;
+            this._eventSource.onmessage = null;
+            this._eventSource.onerror = null;
+            this._eventSource.close();
+        }
+        this._eventSource = undefined;
+        this._connectionId = undefined;
+    }
+
+    private openEventSource(): void {
+        let url = this._sseUrl;
+        if (this._microservice?.length > 0) {
+            const param = `${Globals.microserviceWSQueryArgument}=${encodeURIComponent(this._microservice)}`;
+            url += (url.includes('?') ? '&' : '?') + param;
+        }
+
+        this._connectionId = undefined;
+        this._eventSource = new EventSource(url);
+
+        this._eventSource.onopen = () => {
+            if (this._disconnected) return;
+            console.log(`SSE hub connection established: '${url}'`);
+            this._policy.reset();
+            this._keepAlive.start();
+
+            // If the server does not send a Connected message within the timeout, the
+            // connection is broken. Close and retry via the reconnect policy.
+            this.clearConnectTimeout();
+            this._connectTimeoutTimer = setTimeout(() => {
+                if (!this._disconnected && !this._connectionId) {
+                    console.warn(`SSE hub: no Connected message within ${this._connectTimeoutMs}ms, retrying '${url}'`);
+                    this.reconnect();
+                }
+            }, this._connectTimeoutMs);
+        };
+
+        this._eventSource.onmessage = (event: MessageEvent) => {
+            if (this._disconnected) return;
+            this._keepAlive.recordActivity();
+            this.handleMessage(event.data as string);
+        };
+
+        this._eventSource.onerror = () => {
+            if (this._disconnected) return;
+            console.warn(`SSE hub connection error: '${url}'`);
+            this.reconnect();
+        };
+    }
+
+    private reconnect(): void {
+        this._keepAlive.stop();
+        this.clearConnectTimeout();
+
+        // Close the EventSource so the reconnect policy manages the schedule.
+        this._eventSource?.close();
+        this._eventSource = undefined;
+        this._connectionId = undefined;
+
+        // Move all active subscriptions to pending so they re-subscribe when
+        // the next Connected message arrives after the managed reconnect.
+        for (const [queryId, sub] of this._subscriptions) {
+            this._pendingSubscriptions.set(queryId, sub);
+        }
+
+        if (this._subscriptions.size === 0) return;
+
+        this._policy.schedule(() => {
+            if (!this._disconnected && this._subscriptions.size > 0) {
+                this.openEventSource();
+            }
+        }, this._sseUrl);
+    }
+
+    private clearConnectTimeout(): void {
+        if (this._connectTimeoutTimer !== undefined) {
+            clearTimeout(this._connectTimeoutTimer);
+            this._connectTimeoutTimer = undefined;
+        }
+    }
+
+    private handleMessage(rawData: string): void {
+        try {
+            const message = JSON.parse(rawData) as HubMessage;
+
+            switch (message.type) {
+                case HubMessageType.Connected:
+                    this.handleConnected(message);
+                    break;
+                case HubMessageType.QueryResult:
+                    this.handleQueryResult(message);
+                    break;
+                case HubMessageType.Ping:
+                    // Server-sent keep-alive ping — activity already recorded in onmessage.
+                    break;
+                case HubMessageType.Unauthorized:
+                    console.warn(`SSE hub: query '${message.queryId}' unauthorized`);
+                    this.handleUnauthorized(message);
+                    break;
+                case HubMessageType.Error:
+                    console.error(`SSE hub: query '${message.queryId}' error:`, message.payload);
+                    break;
+            }
+        } catch (error) {
+            console.error('SSE hub: error parsing message', error);
+        }
+    }
+
+    private handleConnected(message: HubMessage): void {
+        this._connectionId = message.payload as string;
+        console.log(`SSE hub: connected with id '${this._connectionId}'`);
+
+        // Connected message arrived — cancel the connect timeout.
+        this.clearConnectTimeout();
+
+        // Send all pending subscriptions now that we have a connection ID.
+        for (const [queryId, sub] of this._pendingSubscriptions) {
+            this.sendSubscribe(queryId, sub.request);
+        }
+        this._pendingSubscriptions.clear();
+    }
+
+    private handleQueryResult(message: HubMessage): void {
+        if (!message.queryId) return;
+
+        const sub = this._subscriptions.get(message.queryId);
+        if (!sub) return;
+
+        const result = message.payload as QueryResult<any>;
+        sub.callback(result);
+    }
+
+    private handleUnauthorized(message: HubMessage): void {
+        if (!message.queryId) return;
+
+        const sub = this._subscriptions.get(message.queryId);
+        if (!sub) return;
+
+        this._subscriptions.delete(message.queryId);
+        this._pendingSubscriptions.delete(message.queryId);
+        sub.callback(QueryResult.unauthorized());
+    }
+
+    private sendSubscribe(queryId: string, request: SubscriptionRequest, attempt: number = 0): void {
+        if (!this._connectionId || this._disconnected) return;
+
+        // Capture the connection ID so retries can detect if a reconnect has already fired
+        // for a different reason and made this retry obsolete.
+        const connectionId = this._connectionId;
+
+        const body = {
+            connectionId,
+            queryId,
+            request,
+        };
+
+        const customHeaders = Globals.httpHeadersCallback?.() ?? {};
+
+        // Maximum number of subscribe retries before falling back to a full SSE reconnect.
+        // In a round-robin load-balanced deployment the subscribe POST may land on a different
+        // backend instance than the one holding the SSE connection.  Retrying gives the load
+        // balancer the chance to route a subsequent attempt to the correct instance without
+        // tearing down the SSE connection unnecessarily.  With N backend instances at most
+        // N-1 retries are needed, so 3 retries covers deployments with up to 4 replicas.
+        const maxRetries = 3;
+        const retryDelayMs = 200;
+
+        fetch(this._subscribeUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...customHeaders },
+            body: JSON.stringify(body),
+        }).then(response => {
+            if (!response.ok) {
+                if (attempt < maxRetries && this._connectionId === connectionId && !this._disconnected) {
+                    setTimeout(() => this.sendSubscribe(queryId, request, attempt + 1), retryDelayMs * (attempt + 1));
+                } else if (this._connectionId === connectionId && !this._disconnected) {
+                    console.warn(`SSE hub: subscribe POST for '${queryId}' returned ${response.status} after ${attempt + 1} attempt(s), reconnecting`);
+                    this.reconnect();
+                }
+            }
+        }).catch(error => {
+            if (attempt < maxRetries && this._connectionId === connectionId && !this._disconnected) {
+                setTimeout(() => this.sendSubscribe(queryId, request, attempt + 1), retryDelayMs * (attempt + 1));
+            } else if (this._connectionId === connectionId && !this._disconnected) {
+                console.error(`SSE hub: subscribe POST failed for '${queryId}' after ${attempt + 1} attempt(s), reconnecting`, error);
+                this.reconnect();
+            }
+        });
+    }
+
+    private sendUnsubscribe(queryId: string): void {
+        if (!this._connectionId) return;
+
+        const body = {
+            connectionId: this._connectionId,
+            queryId,
+        };
+
+        const customHeaders = Globals.httpHeadersCallback?.() ?? {};
+
+        fetch(this._unsubscribeUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...customHeaders },
+            body: JSON.stringify(body),
+        }).catch(error => {
+            console.error(`SSE hub: unsubscribe POST failed for '${queryId}'`, error);
+        });
+    }
+}

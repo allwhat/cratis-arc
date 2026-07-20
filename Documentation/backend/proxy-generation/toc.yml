@@ -1,0 +1,16 @@
+- name: Overview
+  href: index.md
+- name: Getting Started
+  href: getting-started.md
+- name: Configuration
+  href: Configuration/toc.yml
+- name: Commands
+  href: commands.md
+- name: Queries
+  href: queries.md
+- name: Validation
+  href: validation.md
+- name: Identity Details
+  href: identity-details.md
+- name: File Index Tracking
+  href: file-index-tracking.md

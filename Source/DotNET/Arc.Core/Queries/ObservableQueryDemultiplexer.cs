@@ -1,0 +1,1010 @@
+// Copyright (c) Cratis. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.WebSockets;
+using System.Reactive.Disposables;
+using System.Reactive.Subjects;
+using System.Text.Json;
+using Cratis.Arc.Http;
+using Cratis.DependencyInjection;
+using Cratis.Execution;
+using Cratis.Reflection;
+using Cratis.Strings;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace Cratis.Arc.Queries;
+
+/// <summary>
+/// Represents an implementation of <see cref="IObservableQueryDemultiplexer"/> providing composite observable
+/// query streaming over a fixed WebSocket endpoint (<c>/.cratis/queries/ws</c>) and a fixed
+/// Server-Sent Events endpoint (<c>/.cratis/queries/sse</c>).
+/// </summary>
+/// <remarks>
+/// <para>
+/// Authorization is honored for every subscription through the query pipeline filters. If the
+/// current user is not authorized to perform a query, an
+/// <see cref="ObservableQueryHubMessageType.Unauthorized"/> message is sent instead of data.
+/// </para>
+/// <para>
+/// Both transports support multiple concurrent subscriptions over a single connection.
+/// The WebSocket transport uses bidirectional frames; the SSE transport uses separate POST
+/// endpoints for subscribe/unsubscribe, correlated via a server-assigned connection identifier.
+/// </para>
+/// </remarks>
+/// <param name="queryPipeline">The <see cref="IQueryPipeline"/> used to perform and authorize queries.</param>
+/// <param name="queryContextManager">The <see cref="IQueryContextManager"/> for managing query contexts.</param>
+/// <param name="httpRequestContextAccessor">The <see cref="IHttpRequestContextAccessor"/> used to propagate the caller's identity into the authorization pipeline.</param>
+/// <param name="hostApplicationLifetime">The <see cref="IHostApplicationLifetime"/> used to cancel connections on shutdown.</param>
+/// <param name="readModelInterceptors">The <see cref="IReadModelInterceptors"/> used to intercept (e.g. decrypt compliance/PII properties on) each emitted read model before it is sent to the client.</param>
+/// <param name="serviceProvider">The <see cref="IServiceProvider"/> used to resolve interceptors. The root provider is used because subscriptions outlive the short-lived subscribe request scope.</param>
+/// <param name="arcOptions">The <see cref="ArcOptions"/> used for JSON serialization.</param>
+/// <param name="healthTracker">The <see cref="IQueryHealthTracker"/> used to track subscription health.</param>
+/// <param name="logger">The logger.</param>
+[Singleton]
+public class ObservableQueryDemultiplexer(
+    IQueryPipeline queryPipeline,
+    IQueryContextManager queryContextManager,
+    IHttpRequestContextAccessor httpRequestContextAccessor,
+    IHostApplicationLifetime hostApplicationLifetime,
+    IReadModelInterceptors readModelInterceptors,
+    IServiceProvider serviceProvider,
+    IOptions<ArcOptions> arcOptions,
+    IQueryHealthTracker healthTracker,
+    ILogger<ObservableQueryDemultiplexer> logger) : IObservableQueryDemultiplexer
+{
+    const int WebSocketBufferSize = 1024 * 4;
+
+    readonly ConcurrentDictionary<string, SSEConnectionState> _sseConnections = new();
+    readonly ChangeSetComputor _changeSetComputor = new(arcOptions.Value.JsonSerializerOptions);
+    int _nextConnectionId;
+
+    /// <inheritdoc/>
+    public async Task HandleWebSocketConnection(IHttpRequestContext context)
+    {
+        logger.WebSocketClientConnected();
+
+        httpRequestContextAccessor.Current = context;
+
+        var connectionId = $"ws-{Interlocked.Increment(ref _nextConnectionId)}";
+        var webSocket = await context.WebSockets.AcceptWebSocket(context.RequestAborted);
+        var subscriptions = new ConcurrentDictionary<string, IDisposable>();
+        var writeLock = new SemaphoreSlim(1, 1);
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+            context.RequestAborted,
+            hostApplicationLifetime.ApplicationStopping);
+
+        var keepAliveTracker = new KeepAliveTracker();
+        var keepAliveTask = Task.CompletedTask;
+
+        try
+        {
+#pragma warning disable CA2025 // keepAliveTask is always awaited in the finally block before linkedCts is disposed
+            keepAliveTask = RunWebSocketKeepAlive(webSocket, keepAliveTracker, writeLock, linkedCts.Token);
+#pragma warning restore CA2025
+            await ReadWebSocketMessages(webSocket, subscriptions, context, connectionId, keepAliveTracker, writeLock, linkedCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown — nothing to report.
+        }
+        catch (WebSocketException ex)
+        {
+            logger.ErrorProcessingMessage(ex);
+        }
+        finally
+        {
+            await linkedCts.CancelAsync();
+            await keepAliveTask;
+
+            foreach (var subscription in subscriptions.Values)
+            {
+                subscription.Dispose();
+            }
+
+            healthTracker.RemoveConnection(connectionId);
+            writeLock.Dispose();
+
+            logger.WebSocketClientDisconnected();
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task HandleSSEConnection(IHttpRequestContext context)
+    {
+        var connectionId = Guid.NewGuid().ToString();
+
+        logger.SseClientConnected(connectionId);
+
+        httpRequestContextAccessor.Current = context;
+
+        context.SetSseResponseHeaders();
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+            context.RequestAborted,
+            hostApplicationLifetime.ApplicationStopping);
+
+        var state = new SSEConnectionState(context, linkedCts);
+        _sseConnections[connectionId] = state;
+
+        var keepAliveTask = RunSseKeepAlive(context, state.KeepAliveTracker, linkedCts, state.WriteLock);
+
+        try
+        {
+            // Send the Connected message so the client knows its connection ID for POST requests.
+            await SendSseMessage(context, ObservableQueryHubMessage.CreateConnected(connectionId), state.KeepAliveTracker, linkedCts, state.WriteLock);
+
+            // Block until the client disconnects or the server shuts down.
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            linkedCts.Token.Register(() => tcs.TrySetResult());
+            await tcs.Task;
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown — nothing to report.
+        }
+        finally
+        {
+            _sseConnections.TryRemove(connectionId, out _);
+
+            foreach (var subscription in state.Subscriptions.Values)
+            {
+                subscription.Dispose();
+            }
+
+            state.Subscriptions.Clear();
+
+            await linkedCts.CancelAsync();
+            await keepAliveTask;
+        }
+
+        logger.SseClientDisconnected(connectionId);
+    }
+
+    /// <inheritdoc/>
+    public async Task HandleSSESubscribe(IHttpRequestContext context)
+    {
+        if (await context.ReadBodyAsJson(typeof(ObservableQuerySSESubscribeRequest), context.RequestAborted)
+            is not ObservableQuerySSESubscribeRequest body
+            || string.IsNullOrEmpty(body.ConnectionId)
+            || string.IsNullOrEmpty(body.QueryId)
+            || body.Request is null)
+        {
+            context.SetStatusCode(400);
+            return;
+        }
+
+        if (!_sseConnections.TryGetValue(body.ConnectionId, out var state))
+        {
+            logger.SseUnknownConnection(body.ConnectionId);
+            context.SetStatusCode(404);
+            return;
+        }
+
+        // The subscribe POST carries the latest cookies and headers, which the middleware
+        // already authenticated. Transfer the principal to the SSE connection context so the
+        // authorization pipeline sees the current identity — not the one from when the SSE
+        // GET was originally established (which may have been anonymous).
+        state.Context.User = context.User;
+        httpRequestContextAccessor.Current = state.Context;
+
+        logger.ClientSubscribed(body.Request.QueryName, body.QueryId);
+
+        // If there's an existing subscription for this queryId, dispose it first
+        if (state.Subscriptions.TryRemove(body.QueryId, out var existing))
+        {
+            existing.Dispose();
+            healthTracker.UnregisterSubscription(body.ConnectionId, body.QueryId);
+        }
+
+        var wasUnauthorized = false;
+
+        var subscription = await CreateSubscription(
+            state.Context,
+            body.QueryId,
+            body.Request,
+            async result =>
+            {
+                var msg = ObservableQueryHubMessage.CreateQueryResult(body.QueryId, result);
+                await SendSseMessage(state.Context, msg, state.KeepAliveTracker, state.CancellationTokenSource, state.WriteLock);
+                healthTracker.RecordDataServed(body.ConnectionId, body.QueryId);
+            },
+            async (id, errorMsg) =>
+            {
+                var msg = ObservableQueryHubMessage.CreateError(id, errorMsg);
+                await SendSseMessage(state.Context, msg, state.KeepAliveTracker, state.CancellationTokenSource, state.WriteLock);
+            },
+            async id =>
+            {
+                wasUnauthorized = true;
+                var msg = ObservableQueryHubMessage.CreateUnauthorized(id);
+                await SendSseMessage(state.Context, msg, state.KeepAliveTracker, state.CancellationTokenSource, state.WriteLock);
+            },
+            state.CancellationTokenSource.Token);
+
+        if (wasUnauthorized)
+        {
+            context.SetStatusCode(401);
+            return;
+        }
+
+        if (subscription is not null)
+        {
+            state.Subscriptions[body.QueryId] = subscription;
+
+            // Register subscription with health tracker
+            var metadata = CreateSubscriptionMetadata(body.QueryId, body.Request, context, "SSE");
+            healthTracker.RegisterSubscription(body.ConnectionId, "SSE", metadata);
+        }
+
+        context.SetStatusCode(200);
+    }
+
+    /// <inheritdoc/>
+    public async Task HandleSSEUnsubscribe(IHttpRequestContext context)
+    {
+        if (await context.ReadBodyAsJson(typeof(ObservableQuerySSEUnsubscribeRequest), context.RequestAborted)
+            is not ObservableQuerySSEUnsubscribeRequest body
+            || string.IsNullOrEmpty(body.ConnectionId)
+            || string.IsNullOrEmpty(body.QueryId))
+        {
+            context.SetStatusCode(400);
+            return;
+        }
+
+        if (!_sseConnections.TryGetValue(body.ConnectionId, out var state))
+        {
+            logger.SseUnknownConnection(body.ConnectionId);
+            context.SetStatusCode(404);
+            return;
+        }
+
+        if (state.Subscriptions.TryRemove(body.QueryId, out var subscription))
+        {
+            subscription.Dispose();
+            logger.ClientUnsubscribed(body.QueryId);
+            healthTracker.UnregisterSubscription(body.ConnectionId, body.QueryId);
+        }
+
+        context.SetStatusCode(200);
+    }
+
+    async Task ReadWebSocketMessages(
+        IWebSocket webSocket,
+        ConcurrentDictionary<string, IDisposable> subscriptions,
+        IHttpRequestContext context,
+        string connectionId,
+        KeepAliveTracker keepAliveTracker,
+        SemaphoreSlim writeLock,
+        CancellationToken token)
+    {
+        var buffer = new byte[WebSocketBufferSize];
+
+        while (!token.IsCancellationRequested && webSocket.State == WebSocketState.Open)
+        {
+            WebSocketReceiveResult received;
+
+            try
+            {
+                received = await webSocket.Receive(new ArraySegment<byte>(buffer), token);
+            }
+            catch (WebSocketException)
+            {
+                break;
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            if (received.CloseStatus.HasValue)
+            {
+                await webSocket.Close(received.CloseStatus.Value, received.CloseStatusDescription, token);
+                break;
+            }
+
+            if (received.MessageType != System.Net.WebSockets.WebSocketMessageType.Text)
+            {
+                continue;
+            }
+
+            try
+            {
+                var json = System.Text.Encoding.UTF8.GetString(buffer, 0, received.Count);
+                var message = JsonSerializer.Deserialize<ObservableQueryHubMessage>(json, arcOptions.Value.JsonSerializerOptions);
+
+                if (message is null)
+                {
+                    continue;
+                }
+
+                await ProcessWebSocketMessage(message, webSocket, subscriptions, context, connectionId, keepAliveTracker, writeLock, token);
+            }
+            catch (Exception ex)
+            {
+                logger.ErrorProcessingMessage(ex);
+            }
+        }
+
+        // Clean up subscriptions on disconnect
+        foreach (var subscription in subscriptions.Values)
+        {
+            subscription.Dispose();
+        }
+
+        subscriptions.Clear();
+    }
+
+    async Task ProcessWebSocketMessage(
+        ObservableQueryHubMessage message,
+        IWebSocket webSocket,
+        ConcurrentDictionary<string, IDisposable> subscriptions,
+        IHttpRequestContext context,
+        string connectionId,
+        KeepAliveTracker keepAliveTracker,
+        SemaphoreSlim writeLock,
+        CancellationToken token)
+    {
+        // Any inbound message from the client counts as activity — no keep-alive needed.
+        keepAliveTracker.RecordActivity();
+
+        switch (message.Type)
+        {
+            case ObservableQueryHubMessageType.Subscribe:
+                await HandleWebSocketSubscribe(message, webSocket, subscriptions, context, connectionId, keepAliveTracker, writeLock, token);
+                break;
+
+            case ObservableQueryHubMessageType.Unsubscribe:
+                HandleWebSocketUnsubscribe(message, subscriptions, connectionId);
+                break;
+
+            case ObservableQueryHubMessageType.Ping:
+                await SendWebSocketMessage(webSocket, ObservableQueryHubMessage.CreatePong(message.Timestamp ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), keepAliveTracker, writeLock, token);
+                break;
+        }
+    }
+
+    async Task HandleWebSocketSubscribe(
+        ObservableQueryHubMessage message,
+        IWebSocket webSocket,
+        ConcurrentDictionary<string, IDisposable> subscriptions,
+        IHttpRequestContext context,
+        string connectionId,
+        KeepAliveTracker keepAliveTracker,
+        SemaphoreSlim writeLock,
+        CancellationToken token)
+    {
+        var request = DeserializeSubscriptionRequest(message.Payload);
+        if (request is null || string.IsNullOrEmpty(request.QueryName))
+        {
+            logger.MissingQueryName(message.QueryId);
+            return;
+        }
+
+        logger.ClientSubscribed(request.QueryName, message.QueryId ?? string.Empty);
+
+        // If there's an existing subscription for this queryId, dispose it first
+        if (message.QueryId is not null && subscriptions.TryRemove(message.QueryId, out var existing))
+        {
+            existing.Dispose();
+            healthTracker.UnregisterSubscription(connectionId, message.QueryId);
+        }
+
+        var queryId = message.QueryId ?? Guid.NewGuid().ToString();
+
+        var subscription = await CreateSubscription(
+            context,
+            queryId,
+            request,
+            async result =>
+            {
+                var msg = ObservableQueryHubMessage.CreateQueryResult(queryId, result);
+                await SendWebSocketMessage(webSocket, msg, keepAliveTracker, writeLock, token);
+                healthTracker.RecordDataServed(connectionId, queryId);
+            },
+            async (id, errorMsg) =>
+            {
+                var msg = ObservableQueryHubMessage.CreateError(id, errorMsg);
+                await SendWebSocketMessage(webSocket, msg, keepAliveTracker, writeLock, token);
+            },
+            async id =>
+            {
+                var msg = ObservableQueryHubMessage.CreateUnauthorized(id);
+                await SendWebSocketMessage(webSocket, msg, keepAliveTracker, writeLock, token);
+            },
+            token);
+
+        if (subscription is not null)
+        {
+            subscriptions[queryId] = subscription;
+
+            // Register subscription with health tracker
+            var metadata = CreateSubscriptionMetadata(queryId, request, context, "WebSocket");
+            healthTracker.RegisterSubscription(connectionId, "WebSocket", metadata);
+        }
+    }
+
+    void HandleWebSocketUnsubscribe(
+        ObservableQueryHubMessage message,
+        ConcurrentDictionary<string, IDisposable> subscriptions,
+        string connectionId)
+    {
+        var queryId = message.QueryId;
+        if (queryId is null)
+        {
+            return;
+        }
+
+        if (subscriptions.TryRemove(queryId, out var subscription))
+        {
+            subscription.Dispose();
+            logger.ClientUnsubscribed(queryId);
+            healthTracker.UnregisterSubscription(connectionId, queryId);
+        }
+    }
+
+    async Task<IDisposable?> CreateSubscription(
+        IHttpRequestContext context,
+        string queryId,
+        ObservableQuerySubscriptionRequest request,
+        Func<QueryResult, Task> onNext,
+        Func<string, string, Task> onError,
+        Func<string, Task> onUnauthorized,
+        CancellationToken token)
+    {
+        var paging = BuildPaging(request);
+        var sorting = BuildSorting(request);
+        var arguments = BuildQueryArguments(request.Arguments);
+        var fullyQualifiedName = new FullyQualifiedQueryName(request.QueryName);
+
+        // Run through the full query pipeline (including authorization filters)
+        var queryResult = await queryPipeline.Perform(
+            fullyQualifiedName,
+            arguments,
+            paging,
+            sorting,
+            context.RequestServices);
+
+        if (!queryResult.IsAuthorized)
+        {
+            logger.QueryUnauthorized(request.QueryName, queryId);
+            await onUnauthorized(queryId);
+            return null;
+        }
+
+        if (!queryResult.IsSuccess)
+        {
+            var errorMsg = string.Join("; ", queryResult.ExceptionMessages);
+            await onError(queryId, errorMsg);
+            return null;
+        }
+
+        var streamingData = queryResult.Data;
+        if (streamingData is null || !IsStreamingResult(streamingData))
+        {
+            // Non-streaming result — send current snapshot and return null (no long-lived subscription)
+            var queryResultWithData = new QueryResult
+            {
+                CorrelationId = queryResult.CorrelationId,
+                Data = queryResult.Data,
+                IsAuthorized = true,
+                ValidationResults = [],
+                ExceptionMessages = [],
+                ExceptionStackTrace = string.Empty,
+                Paging = queryResult.Paging
+            };
+
+            await onNext(queryResultWithData);
+            return null;
+        }
+
+        return SubscribeToStreamingData(streamingData, queryId, queryResult.Paging, request.TransferMode, queryResult.CorrelationId, onNext, onError, token);
+    }
+
+    IDisposable? SubscribeToStreamingData(
+        object streamingData,
+        string queryId,
+        PagingInfo paging,
+        string? transferMode,
+        CorrelationId correlationId,
+        Func<QueryResult, Task> onNext,
+        Func<string, string, Task> onError,
+        CancellationToken token)
+    {
+        var type = streamingData.GetType();
+
+        if (type.ImplementsOpenGeneric(typeof(ISubject<>)))
+        {
+            return SubscribeToSubject(streamingData, type, queryId, paging, transferMode, correlationId, onNext, onError, token);
+        }
+
+        if (type.ImplementsOpenGeneric(typeof(IAsyncEnumerable<>)))
+        {
+            _ = StreamAsyncEnumerable(streamingData, type, queryId, paging, correlationId, onNext, onError, token);
+        }
+
+        return null;
+    }
+
+    IDisposable SubscribeToSubject(
+        object subject,
+        Type subjectType,
+        string queryId,
+        PagingInfo paging,
+        string? transferMode,
+        CorrelationId correlationId,
+        Func<QueryResult, Task> onNext,
+        Func<string, string, Task> onError,
+        CancellationToken token)
+    {
+        var elementType = subjectType.GetInterfaces()
+            .First(_ => _.IsGenericType && _.GetGenericTypeDefinition() == typeof(ISubject<>))
+            .GetGenericArguments()[0];
+
+        var method = typeof(ObservableQueryDemultiplexer)
+            .GetMethod(nameof(SubscribeToSubjectOfType), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .MakeGenericMethod(elementType);
+
+        return (IDisposable)method.Invoke(this, [subject, queryId, paging, transferMode, correlationId, onNext, onError, token])!;
+    }
+
+    CompositeDisposable SubscribeToSubjectOfType<T>(
+        ISubject<T> subject,
+        string queryId,
+        PagingInfo paging,
+        string? transferMode,
+        CorrelationId correlationId,
+        Func<QueryResult, Task> onNext,
+        Func<string, string, Task> onError,
+        CancellationToken token)
+    {
+        IEnumerable<object>? previousItems = null;
+        var isDeltaMode = string.Equals(transferMode, "delta", StringComparison.OrdinalIgnoreCase);
+        var isFullMode = string.Equals(transferMode, "full", StringComparison.OrdinalIgnoreCase);
+
+        // Interception (compliance/PII release) is asynchronous. Emissions are serialized through this gate so
+        // the per-emission interception and the ChangeSet's previous/current item bookkeeping stay ordered even
+        // when the underlying subject delivers the next value before the previous one has finished interception.
+        var emissionGate = new SemaphoreSlim(1, 1);
+
+        // Capture the per-subscription query context here, while the AsyncLocal still carries the
+        // context set up by the query pipeline. Observer callbacks below are invoked from the MongoDB
+        // change-stream thread, where AsyncLocal flow does not reach, so reading the manager from
+        // inside the callback would return QueryContext.NotSet and overwrite the real paging info.
+        var subscriptionQueryContext = queryContextManager.Current;
+
+        var subscription = subject.Subscribe(OnEmission, OnSubscriptionError);
+
+        return new CompositeDisposable(subscription, emissionGate);
+
+        async void OnEmission(T data)
+        {
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            await emissionGate.WaitAsync(token);
+            try
+            {
+                var interceptedData = await readModelInterceptors.InterceptEmission(typeof(T), data, serviceProvider);
+
+                var isFirstEmission = previousItems is null;
+
+                // Compute ChangeSet for enumerable results (excludes single-item and string results).
+                // Delta mode: skip computation on first emission (full snapshot is sent instead).
+                // Full mode: skip computation entirely (client always receives the full snapshot).
+                ChangeSet? changeSet = null;
+                if (interceptedData is IEnumerable enumerable and not string)
+                {
+                    var currentItems = enumerable.Cast<object>().ToArray();
+                    if (!isFullMode && (!isDeltaMode || !isFirstEmission))
+                    {
+                        changeSet = _changeSetComputor.Compute(previousItems, currentItems);
+                    }
+
+                    previousItems = currentItems;
+                }
+
+                var result = new QueryResult
+                {
+                    CorrelationId = correlationId,
+
+                    // Delta mode subsequent emissions omit Data; client reconstructs from ChangeSet.
+                    // First emission always includes the full snapshot regardless of mode.
+                    Data = isDeltaMode && !isFirstEmission ? null! : interceptedData!,
+                    IsAuthorized = true,
+                    ValidationResults = [],
+                    ExceptionMessages = [],
+                    ExceptionStackTrace = string.Empty,
+                    Paging = paging,
+
+                    // Delta mode first emission: no ChangeSet (full snapshot is the initial state).
+                    // Full mode: no ChangeSet (Data is always the complete current state).
+                    // Legacy/delta subsequent: include computed ChangeSet.
+                    ChangeSet = isFullMode || (isDeltaMode && isFirstEmission) ? null : changeSet
+                };
+
+                if (subscriptionQueryContext is not null && subscriptionQueryContext != QueryContext.NotSet)
+                {
+                    result.Paging = new PagingInfo(
+                        subscriptionQueryContext.Paging.Page,
+                        subscriptionQueryContext.Paging.Size,
+                        subscriptionQueryContext.TotalItems);
+                }
+
+                await onNext(result);
+            }
+            catch (OperationCanceledException)
+            {
+                // Connection cancelled — nothing to report.
+            }
+            catch (Exception error) when (error is not IOException)
+            {
+                // Transport errors (broken pipe, reset connection) indicate the client disconnected and are
+                // ignored; anything else is a genuine failure that must be surfaced to the subscriber.
+                if (!token.IsCancellationRequested)
+                {
+                    logger.SubscriptionError(queryId, error);
+                    _ = onError(queryId, error.Message);
+                }
+            }
+            finally
+            {
+                emissionGate.Release();
+            }
+        }
+
+        void OnSubscriptionError(Exception error)
+        {
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            // Transport errors (broken pipe, reset connection) indicate the client
+            // disconnected — cancel the connection and do not forward to the client.
+            if (error is IOException)
+            {
+                return;
+            }
+
+            logger.SubscriptionError(queryId, error);
+            _ = onError(queryId, error.Message);
+        }
+    }
+
+    async Task StreamAsyncEnumerable(
+        object enumerable,
+        Type enumerableType,
+        string queryId,
+        PagingInfo paging,
+        CorrelationId correlationId,
+        Func<QueryResult, Task> onNext,
+        Func<string, string, Task> onError,
+        CancellationToken token)
+    {
+        var elementType = enumerableType.GetInterfaces()
+            .First(_ => _.IsGenericType && _.GetGenericTypeDefinition() == typeof(IAsyncEnumerable<>))
+            .GetGenericArguments()[0];
+
+        var method = typeof(ObservableQueryDemultiplexer)
+            .GetMethod(nameof(StreamAsyncEnumerableOfType), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .MakeGenericMethod(elementType);
+
+        await (Task)method.Invoke(this, [enumerable, queryId, paging, correlationId, onNext, onError, token])!;
+    }
+
+    async Task StreamAsyncEnumerableOfType<T>(
+        IAsyncEnumerable<T> enumerable,
+        string queryId,
+        PagingInfo paging,
+        CorrelationId correlationId,
+        Func<QueryResult, Task> onNext,
+        Func<string, string, Task> onError,
+        CancellationToken token)
+    {
+        try
+        {
+            await foreach (var item in enumerable.WithCancellation(token))
+            {
+                if (token.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                var result = new QueryResult
+                {
+                    CorrelationId = correlationId,
+                    Data = item!,
+                    IsAuthorized = true,
+                    ValidationResults = [],
+                    ExceptionMessages = [],
+                    ExceptionStackTrace = string.Empty,
+                    Paging = paging
+                };
+
+                await onNext(result);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Client disconnected.
+        }
+        catch (IOException)
+        {
+            // Transport error — client disconnected. Do not forward to the client.
+        }
+        catch (Exception ex)
+        {
+            logger.SubscriptionError(queryId, ex);
+            await onError(queryId, ex.Message);
+        }
+    }
+
+    async Task SendWebSocketMessage(IWebSocket webSocket, ObservableQueryHubMessage message, KeepAliveTracker keepAliveTracker, SemaphoreSlim writeLock, CancellationToken token)
+    {
+        var lockHeld = false;
+
+        try
+        {
+            if (webSocket.State != WebSocketState.Open)
+            {
+                return;
+            }
+
+            await writeLock.WaitAsync(token);
+            lockHeld = true;
+
+#pragma warning disable CA1508 // Avoid dead conditional code
+            if (webSocket.State != WebSocketState.Open)
+            {
+                return;
+            }
+#pragma warning restore CA1508 // Avoid dead conditional code
+
+            var json = JsonSerializer.SerializeToUtf8Bytes(message, arcOptions.Value.JsonSerializerOptions);
+            await webSocket.Send(new ArraySegment<byte>(json), System.Net.WebSockets.WebSocketMessageType.Text, true, token);
+            keepAliveTracker.RecordMessageSent();
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown or token cancelled
+        }
+        catch (Exception ex)
+        {
+            logger.ErrorSendingMessage(ex);
+        }
+        finally
+        {
+            if (lockHeld)
+            {
+                writeLock.Release();
+            }
+        }
+    }
+
+    async Task SendSseMessage(
+        IHttpRequestContext context,
+        ObservableQueryHubMessage message,
+        KeepAliveTracker keepAliveTracker,
+        CancellationTokenSource cts,
+        SemaphoreSlim writeLock)
+    {
+        var writeLockHeld = false;
+
+        try
+        {
+            await writeLock.WaitAsync(cts.Token);
+            writeLockHeld = true;
+
+            var json = JsonSerializer.Serialize(message, arcOptions.Value.JsonSerializerOptions);
+            await context.Write($"data: {json}\n\n", cts.Token);
+            keepAliveTracker.RecordMessageSent();
+        }
+        catch (HttpListenerException)
+        {
+            // Client disconnected — cancel the connection token source to trigger cleanup.
+            await cts.CancelAsync();
+        }
+        catch (IOException)
+        {
+            // On macOS and some .NET runtimes, HttpListener throws IOException for broken-pipe
+            // instead of HttpListenerException — treat identically.
+            await cts.CancelAsync();
+        }
+        catch (ArgumentNullException ex) when (ex.ParamName == "array")
+        {
+            // StreamPipeWriter can throw this during response teardown when writes race with transport shutdown.
+            await cts.CancelAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown — nothing to report.
+        }
+        catch (Exception ex)
+        {
+            logger.ErrorSendingMessage(ex);
+        }
+        finally
+        {
+            if (writeLockHeld)
+            {
+                writeLock.Release();
+            }
+        }
+    }
+
+    async Task RunWebSocketKeepAlive(IWebSocket webSocket, KeepAliveTracker keepAliveTracker, SemaphoreSlim writeLock, CancellationToken token)
+    {
+        var interval = arcOptions.Value.Query.KeepAliveInterval;
+
+        if (interval <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                await Task.Delay(interval, token);
+
+                if (!token.IsCancellationRequested && keepAliveTracker.ShouldSendKeepAlive(interval))
+                {
+                    await SendWebSocketMessage(webSocket, ObservableQueryHubMessage.CreatePing(), keepAliveTracker, writeLock, token);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown — nothing to report.
+        }
+    }
+
+    async Task RunSseKeepAlive(IHttpRequestContext context, KeepAliveTracker keepAliveTracker, CancellationTokenSource cts, SemaphoreSlim writeLock)
+    {
+        var interval = arcOptions.Value.Query.KeepAliveInterval;
+
+        if (interval <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            while (!cts.Token.IsCancellationRequested)
+            {
+                await Task.Delay(interval, cts.Token);
+
+                if (!cts.Token.IsCancellationRequested && keepAliveTracker.ShouldSendKeepAlive(interval))
+                {
+                    await SendSseMessage(context, ObservableQueryHubMessage.CreatePing(), keepAliveTracker, cts, writeLock);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown — nothing to report.
+        }
+    }
+
+#pragma warning disable SA1204 // Static members should appear before non-static members
+    static bool IsStreamingResult(object data) =>
+        data.GetType().ImplementsOpenGeneric(typeof(ISubject<>)) ||
+        data.GetType().ImplementsOpenGeneric(typeof(IAsyncEnumerable<>));
+
+    static Paging BuildPaging(ObservableQuerySubscriptionRequest request)
+    {
+        if (request.PageSize.HasValue)
+        {
+            return new Paging(request.Page ?? 0, request.PageSize.Value, true);
+        }
+
+        return Paging.NotPaged;
+    }
+
+    static Sorting BuildSorting(ObservableQuerySubscriptionRequest request)
+    {
+        if (!string.IsNullOrEmpty(request.SortBy) && !string.IsNullOrEmpty(request.SortDirection))
+        {
+            var direction = request.SortDirection.Equals("desc", StringComparison.OrdinalIgnoreCase)
+                ? SortDirection.Descending
+                : SortDirection.Ascending;
+
+            return new Sorting(request.SortBy.ToPascalCase(), direction);
+        }
+
+        return Sorting.None;
+    }
+
+    static QueryArguments BuildQueryArguments(IDictionary<string, string?>? arguments)
+    {
+        if (arguments is null)
+        {
+            return QueryArguments.Empty;
+        }
+
+        var result = new QueryArguments();
+        foreach (var kvp in arguments)
+        {
+            if (kvp.Value is not null)
+            {
+                result[kvp.Key] = kvp.Value;
+            }
+        }
+
+        return result;
+    }
+
+    ObservableQuerySubscriptionRequest? DeserializeSubscriptionRequest(object? payload)
+    {
+        if (payload is null)
+        {
+            return null;
+        }
+
+        if (payload is ObservableQuerySubscriptionRequest request)
+        {
+            return request;
+        }
+
+        // When deserialized from JSON, the payload will be a JsonElement
+        if (payload is JsonElement element)
+        {
+            return element.Deserialize<ObservableQuerySubscriptionRequest>(arcOptions.Value.JsonSerializerOptions);
+        }
+
+        try
+        {
+            var json = JsonSerializer.Serialize(payload, arcOptions.Value.JsonSerializerOptions);
+            return JsonSerializer.Deserialize<ObservableQuerySubscriptionRequest>(json, arcOptions.Value.JsonSerializerOptions);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    QuerySubscriptionMetadata CreateSubscriptionMetadata(
+        string subscriptionId,
+        ObservableQuerySubscriptionRequest request,
+        IHttpRequestContext context,
+        string protocol)
+    {
+        var lastDotIndex = request.QueryName.LastIndexOf('.');
+        var readModelType = lastDotIndex >= 0 ? request.QueryName[..lastDotIndex] : request.QueryName;
+
+        return new QuerySubscriptionMetadata
+        {
+            SubscriptionId = subscriptionId,
+            QueryIdentifier = request.QueryName,
+            ReadModelType = readModelType,
+            ConnectedAt = DateTimeOffset.UtcNow,
+            ClientInfo = new QuerySubscriptionClientInfo
+            {
+                RemoteIpAddress = context.Headers.GetValueOrDefault("X-Forwarded-For") ??
+                                  context.Headers.GetValueOrDefault("X-Real-IP") ??
+                                  "unknown",
+                UserAgent = context.Headers.GetValueOrDefault("User-Agent"),
+                UserId = context.User?.Identity?.Name,
+                Protocol = protocol
+            }
+        };
+    }
+#pragma warning restore SA1204
+
+    sealed record SSEConnectionState(
+        IHttpRequestContext Context,
+        CancellationTokenSource CancellationTokenSource)
+    {
+        public ConcurrentDictionary<string, IDisposable> Subscriptions { get; } = new();
+        public KeepAliveTracker KeepAliveTracker { get; } = new();
+        public SemaphoreSlim WriteLock { get; } = new(1, 1);
+    }
+}

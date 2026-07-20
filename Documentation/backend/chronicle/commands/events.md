@@ -1,0 +1,217 @@
+---
+uid: Arc.Chronicle.Commands.Events
+---
+# Events
+
+When a [model-bound](../../commands/model-bound/index.md) command handler returns an event (or a collection of events), Chronicle appends those events to the event log automatically. This lets you keep command handlers focused on decisions and domain rules instead of event log plumbing.
+
+The appends are part of the command's transaction: all events commit atomically when the command succeeds, and none are appended when it fails — see [Transactional Commands](../../commands/transactional-commands.md).
+
+```csharp
+using Cratis.Arc.Commands.ModelBound;
+using Cratis.Chronicle.Events;
+
+[Command]
+public record RegisterCustomer(EventSourceId CustomerId, string Email)
+{
+    public CustomerRegistered Handle()
+    {
+        return new CustomerRegistered(CustomerId, Email);
+    }
+}
+
+[EventType]
+public record CustomerRegistered(EventSourceId CustomerId, string Email);
+```
+
+You can also return multiple events as a collection:
+
+```csharp
+using Cratis.Arc.Commands.ModelBound;
+using Cratis.Chronicle.Events;
+
+[Command]
+public record UpdateCustomerProfile(EventSourceId CustomerId, string DisplayName, string Email)
+{
+    public IEnumerable<object> Handle()
+    {
+        return new object[]
+        {
+            new CustomerDisplayNameChanged(CustomerId, DisplayName),
+            new CustomerEmailChanged(CustomerId, Email)
+        };
+    }
+}
+
+[EventType]
+public record CustomerDisplayNameChanged(EventSourceId CustomerId, string DisplayName);
+
+[EventType]
+public record CustomerEmailChanged(EventSourceId CustomerId, string Email);
+```
+
+Chronicle uses the command context to resolve the event source identity and event stream metadata before appending events.
+
+## Event Source Id Resolution
+
+Chronicle resolves the event source id for commands using a small set of conventions. This value is stored in the command context and is required for event appending.
+
+Chronicle resolves the event source id in this order:
+
+1. Implement `ICanProvideEventSourceId` on the command and return the id from `GetEventSourceId()`.
+2. Add a property of type `EventSourceId` to the command.
+3. Mark a property with `[Key]` and let Chronicle use its value as the event source id.
+
+If none of these are present, Chronicle creates a new `EventSourceId` so the command still has a valid identity for event appends.
+
+```csharp
+using Cratis.Arc.Commands.ModelBound;
+using Cratis.Chronicle.Events;
+using Cratis.Chronicle.Keys;
+
+[Command]
+public record OpenAccount(Guid AccountId, string OwnerName) : ICanProvideEventSourceId
+{
+    public EventSourceId GetEventSourceId() => AccountId.ToString();
+}
+
+[Command]
+public record RenameAccount(EventSourceId AccountId, string NewName);
+
+[Command]
+public record CloseAccount([Key] Guid AccountId);
+```
+
+For the full reference, including how Chronicle uses the same identity conventions for query arguments and how you can override the command value by returning `EventSourceId` from `Handle()`, see [Resolving EventSourceId](../resolving-event-source-id.md) and [Returning EventSourceId](./returning-event-source-id.md).
+
+## Event Stream Metadata
+
+Chronicle supports additional metadata that can be attached to commands and used when appending events. This metadata tags the appended events with the specified stream identity, making them easier to query and react to.
+
+### EventStreamId
+
+Use `[EventStreamId]` to assign a specific event stream id to a command, or implement `ICanProvideEventStreamId` to supply it dynamically.
+
+```csharp
+using Cratis.Arc.Commands.ModelBound;
+using Cratis.Chronicle.Events;
+
+[Command]
+[EventStreamId("customer-profile")]
+public record UpdateCustomerProfile(EventSourceId CustomerId, string DisplayName, string Email);
+
+[Command]
+public record UpdateCustomerPreferences(EventSourceId CustomerId, string PreferenceKey, string PreferenceValue)
+    : ICanProvideEventStreamId
+{
+    public EventStreamId GetEventStreamId() => "customer-preferences";
+}
+```
+
+If both a non-empty `[EventStreamId]` value and `ICanProvideEventStreamId` are used, Chronicle treats this as ambiguous and throws an `AmbiguousEventStreamId` exception. Choose one approach, or set the attribute value to `null` to defer to the interface.
+
+### EventStreamType
+
+Use `[EventStreamType]` to categorize events under a named stream type. This is useful for grouping related streams, such as separating onboarding events from transaction events for the same event source.
+
+```csharp
+using Cratis.Arc.Commands.ModelBound;
+using Cratis.Arc.Chronicle.Commands;
+using Cratis.Chronicle.Events;
+
+[Command]
+[EventStreamType("Onboarding")]
+public record RegisterCustomer(EventSourceId CustomerId, string Email);
+```
+
+### EventSourceType
+
+Use `[EventSourceType]` to tag events with a specific event source type when they are appended.
+
+```csharp
+using Cratis.Arc.Commands.ModelBound;
+using Cratis.Arc.Chronicle.Commands;
+using Cratis.Chronicle.Events;
+
+[Command]
+[EventSourceType("Customer")]
+public record RegisterCustomer(EventSourceId CustomerId, string Email);
+```
+
+These metadata attributes tag the appended events without affecting concurrency control. To additionally participate in [concurrency scoping](./concurrency.md), set `concurrency: true` on the attribute.
+
+## Events for Specific Event Sources
+
+Sometimes a single command needs to append events to multiple different event sources. The standard approach appends all events to the same event source resolved from the command context, which is fine for the common case. When you need finer control — for example, a fund transfer that debits one account and credits another — use `EventForEventSourceId`.
+
+`EventForEventSourceId` is a record that pairs an event with an explicit `EventSourceId`. Chronicle appends each event to its specified event source, independently of the event source id in the command context. Because the command is a [transactional scope](../../commands/transactional-commands.md), the appends across all the event sources are atomic — if any of them is rejected, none of them land.
+
+Return a single `EventForEventSourceId` when only one cross-source event is needed:
+
+```csharp
+using Cratis.Arc.Commands.ModelBound;
+using Cratis.Arc.Chronicle.Commands;
+using Cratis.Chronicle.Events;
+
+[Command]
+public record MigrateCustomerToNewId(EventSourceId OldCustomerId, EventSourceId NewCustomerId)
+{
+    public EventForEventSourceId Handle() =>
+        new(NewCustomerId, new CustomerMigrated(OldCustomerId, NewCustomerId));
+}
+
+[EventType]
+public record CustomerMigrated(EventSourceId OldCustomerId, EventSourceId NewCustomerId);
+```
+
+Return an `IEnumerable<EventForEventSourceId>` to append events to several different event sources in one command:
+
+```csharp
+using Cratis.Arc.Commands.ModelBound;
+using Cratis.Arc.Chronicle.Commands;
+using Cratis.Chronicle.Events;
+
+[Command]
+public record TransferFunds(EventSourceId FromAccountId, EventSourceId ToAccountId, decimal Amount)
+{
+    public IEnumerable<EventForEventSourceId> Handle() =>
+    [
+        new EventForEventSourceId(FromAccountId, new FundsDebited(Amount)),
+        new EventForEventSourceId(ToAccountId, new FundsCredited(Amount))
+    ];
+}
+
+[EventType]
+public record FundsDebited(decimal Amount);
+
+[EventType]
+public record FundsCredited(decimal Amount);
+```
+
+Chronicle appends each event individually, in order. If any append fails (constraint violation, concurrency conflict, or error), Chronicle stops immediately and returns the failure — earlier events in the sequence have already been appended.
+
+You can mix `EventForEventSourceId` values with regular events in a tuple return, letting some events use the command's own event source while others target specific event sources:
+
+```csharp
+using Cratis.Arc.Commands.ModelBound;
+using Cratis.Arc.Chronicle.Commands;
+using Cratis.Chronicle.Events;
+
+[Command]
+public record AcceptOrder(EventSourceId OrderId, EventSourceId CustomerId)
+{
+    public (OrderAccepted, EventForEventSourceId) Handle() =>
+        (
+            new OrderAccepted(OrderId),
+            new EventForEventSourceId(CustomerId, new CustomerOrderAccepted(OrderId))
+        );
+}
+
+[EventType]
+public record OrderAccepted(EventSourceId OrderId);
+
+[EventType]
+public record CustomerOrderAccepted(EventSourceId OrderId);
+```
+
+> `EventForEventSourceId` does not inherit the concurrency scope from the command context. Each append uses the stream metadata from the command (stream id, stream type, event source type) but targets the event source id you supply explicitly.

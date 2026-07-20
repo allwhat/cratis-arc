@@ -1,0 +1,25 @@
+{
+    "extends": "../../../tsconfig.json",
+    "compilerOptions": {
+        "rootDir": ".",
+        "outDir": "dist/esm"
+    },
+    "references": [
+        {
+            "path": "../Arc"
+        }
+    ],
+    "files": [
+        "../../../test.d.ts",
+        "../../../global.d.ts"
+    ],
+    "include": [
+        "**/*.ts",
+        "**/*.tsx"
+    ],
+    "exclude": [
+        "dist",
+        "vite.config.mts",
+        "given.ts"
+    ]
+}

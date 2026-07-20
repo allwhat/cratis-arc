@@ -1,0 +1,1296 @@
+// Copyright (c) Cratis. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+
+using System.Collections;
+using System.Dynamic;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Runtime.Loader;
+using System.Text.RegularExpressions;
+using Cratis.Arc.ProxyGenerator.Templates;
+using Microsoft.Extensions.DependencyModel;
+
+namespace Cratis.Arc.ProxyGenerator;
+
+/// <summary>
+/// Extension methods for working with types.
+/// </summary>
+public static class TypeExtensions
+{
+    /// <summary>
+    /// Gets the definition of object type that is a final one.
+    /// </summary>
+    public static readonly TargetType ObjectTypeFinal = new(typeof(object), "Record<string, unknown>", "Object", Final: true);
+
+#pragma warning disable SA1600 // Elements should be documented
+    internal static Type _conceptType = typeof(NoConcept);
+    internal static Type _nullableType = typeof(Nullable<>);
+    internal static Type _expandoObjectType = typeof(ExpandoObject);
+    internal static Type _stringType = typeof(string);
+    internal static Type _enumerableType = typeof(IEnumerable);
+    internal static Type _genericEnumerableType = typeof(IEnumerable<>);
+    internal static Type _dictionaryType = typeof(IDictionary<,>);
+    internal static Type _asyncEnumerableType = typeof(IAsyncEnumerable<>);
+    internal static Type _controllerBaseType = typeof(object);
+    internal static Type _taskType = typeof(Task);
+    internal static Type _voidType = typeof(void);
+#pragma warning restore SA1600 // Elements should be documented
+
+    static readonly TargetType _numberTargetType = new(typeof(int), "number", "Number");
+    static readonly TargetType _dateTargetType = new(typeof(DateTimeOffset), "Date", "Date");
+    static readonly TargetType _stringTargetType = new(typeof(string), "string", "String");
+    static readonly TargetType _booleanTargetType = new(typeof(bool), "boolean", "Boolean");
+
+    static readonly Dictionary<string, TargetType> _primitiveTypeMap = new()
+    {
+        { typeof(object).FullName!, ObjectTypeFinal },
+        { typeof(char).FullName!, _stringTargetType },
+        { typeof(byte).FullName!, _numberTargetType },
+        { typeof(sbyte).FullName!, _numberTargetType },
+        { typeof(bool).FullName!, _booleanTargetType },
+        { typeof(string).FullName!, _stringTargetType },
+        { typeof(short).FullName!, _numberTargetType },
+        { typeof(int).FullName!, _numberTargetType },
+        { typeof(long).FullName!, _numberTargetType },
+        { typeof(ushort).FullName!, _numberTargetType },
+        { typeof(uint).FullName!, _numberTargetType },
+        { typeof(ulong).FullName!, _numberTargetType },
+        { typeof(float).FullName!, _numberTargetType },
+        { typeof(double).FullName!, _numberTargetType },
+        { typeof(decimal).FullName!, _numberTargetType },
+        { typeof(DateTime).FullName!, _dateTargetType },
+        { typeof(DateTimeOffset).FullName!, _dateTargetType },
+        { typeof(Guid).FullName!, new(typeof(Guid), "Guid", "Guid", "@cratis/fundamentals", FromPackage: true) },
+        { typeof(TimeSpan).FullName!, new(typeof(TimeSpan), "TimeSpan", "TimeSpan", "@cratis/fundamentals", FromPackage: true) },
+        { typeof(DateOnly).FullName!, _dateTargetType },
+        { typeof(TimeOnly).FullName!, _dateTargetType },
+        { typeof(System.Text.Json.Nodes.JsonNode).FullName!, ObjectTypeFinal },
+        { typeof(System.Text.Json.Nodes.JsonObject).FullName!, ObjectTypeFinal },
+        { typeof(System.Text.Json.Nodes.JsonArray).FullName!, ObjectTypeFinal },
+        { typeof(System.Text.Json.JsonDocument).FullName!, ObjectTypeFinal },
+        { typeof(Uri).FullName!, _dateTargetType },
+        { "Cratis.Geospatial.Point", new(typeof(object), "Point", "Point", "@cratis/fundamentals", FromPackage: true) },
+        { "Cratis.Geospatial.LineString", new(typeof(object), "LineString", "LineString", "@cratis/fundamentals", FromPackage: true) },
+        { "Cratis.Geospatial.Polygon", new(typeof(object), "Polygon", "Polygon", "@cratis/fundamentals", FromPackage: true) }
+    };
+
+    static readonly Dictionary<string, Assembly> _assembliesByName = [];
+
+    static readonly HashSet<string> _wellKnownTypeNames =
+    [
+        "Cratis.Arc.Validation.ValidationResult",
+        "Cratis.Arc.Authorization.AuthorizationResult"
+    ];
+
+    static Dictionary<string, string> _assemblyPackageMappings = [];
+    static HashSet<string> _excludedTypeNames = [];
+    static List<string> _excludedNamespacePatterns = [];
+    static List<(string Namespace, string Folder)> _namespaceRoots = [];
+
+    static MetadataAssemblyResolver? _assemblyResolver;
+    static MetadataLoadContext? _metadataLoadContext;
+
+    /// <summary>
+    /// Gets all assemblies gathered from the <see cref="InitializeProjectAssemblies(string, Action{string}, Action{string})"/> method.
+    /// </summary>
+    public static IEnumerable<Assembly> Assemblies { get; private set; } = [];
+
+    /// <summary>
+    /// Sets the assembly-to-package mappings used to map types from specific assemblies to external TypeScript packages.
+    /// </summary>
+    /// <param name="mappings">Dictionary mapping assembly names to package names.</param>
+    public static void SetAssemblyPackageMappings(IReadOnlyDictionary<string, string> mappings)
+    {
+        _assemblyPackageMappings = new Dictionary<string, string>(mappings);
+    }
+
+    /// <summary>
+    /// Sets the types and namespace patterns to exclude from proxy generation.
+    /// </summary>
+    /// <param name="typeNames">Fully qualified type names to exclude.</param>
+    /// <param name="namespacePatterns">Namespace glob patterns (supports <c>*</c> as wildcard) to exclude.</param>
+    public static void SetExcludedTypes(IReadOnlyCollection<string> typeNames, IReadOnlyCollection<string> namespacePatterns)
+    {
+        _excludedTypeNames = [.. typeNames];
+        _excludedNamespacePatterns = [.. namespacePatterns];
+    }
+
+    /// <summary>
+    /// Sets the namespace roots used to determine the output folder structure.
+    /// When a type's namespace begins with a configured root, that root prefix is stripped
+    /// and the remainder is appended under the specified base folder.
+    /// </summary>
+    /// <param name="roots">Pairs of (namespace, base folder), e.g. <c>("MyApp.Features", "features")</c>.</param>
+    public static void SetNamespaceRoots(IReadOnlyCollection<(string Namespace, string Folder)> roots)
+    {
+        _namespaceRoots = [.. roots];
+    }
+
+    /// <summary>
+    /// Check whether a type is excluded from proxy generation by an exact type name match or a namespace glob pattern.
+    /// </summary>
+    /// <param name="type">Type to check.</param>
+    /// <returns><see langword="true"/> if the type is excluded; otherwise <see langword="false"/>.</returns>
+    public static bool IsExcluded(this Type type)
+    {
+        if (type.FullName is null) return false;
+        if (_excludedTypeNames.Contains(type.FullName)) return true;
+        var ns = type.Namespace ?? string.Empty;
+        return _excludedNamespacePatterns.Exists(pattern => MatchesGlobPattern(ns, pattern));
+    }
+
+    /// <summary>
+    /// Check if a type is from a mapped assembly and should be imported from a configured package rather than generated locally.
+    /// </summary>
+    /// <param name="type">Type to check.</param>
+    /// <returns>True if the type is from a mapped assembly, false otherwise.</returns>
+    public static bool IsFromMappedAssembly(this Type type) =>
+        type.Assembly.GetName().Name is { } name && _assemblyPackageMappings.ContainsKey(name);
+
+    /// <summary>
+    /// Check if a type is a flags enum. Uses <see cref="CustomAttributeData"/> to support types loaded via <see cref="MetadataLoadContext"/>.
+    /// </summary>
+    /// <param name="type">Type to check.</param>
+    /// <returns>True if the type has the <see cref="FlagsAttribute"/>, false otherwise.</returns>
+    public static bool IsFlagsEnum(this Type type) =>
+        type.GetCustomAttributesData().Any(attr => attr.AttributeType.FullName == typeof(FlagsAttribute).FullName);
+
+    /// <summary>
+    /// Initialize the project assemblies.
+    /// </summary>
+    /// <param name="assemblyFile">Assembly file to start from.</param>
+    /// <param name="message">Callback for outputting messages.</param>
+    /// <param name="errorMessage">Callback for outputting error messages.</param>
+    /// <returns>True if successful, false if not.</returns>
+    public static bool InitializeProjectAssemblies(string assemblyFile, Action<string> message, Action<string> errorMessage)
+    {
+        message($"  Gather all project referenced assemblies for {assemblyFile}");
+        var assemblyFolder = Path.GetDirectoryName(assemblyFile)!;
+
+        var assembly = Assembly.LoadFile(assemblyFile);
+        var dependencyContext = DependencyContext.Load(assembly);
+        if (dependencyContext is null)
+        {
+            errorMessage($"Could not load dependency context for assembly '{assemblyFile}'");
+            return false;
+        }
+
+        var root = RuntimeEnvironment.GetRuntimeDirectory();
+        root = Path.GetDirectoryName(root)!;
+        var version = Path.GetFileName(root)!;
+        var framework = Directory.GetParent(root)!;
+        var shared = Directory.GetParent(framework.FullName)!;
+        var aspNetCoreAppPath = Path.Combine(shared.FullName, "Microsoft.AspNetCore.App", version);
+
+        message($"  Runtime assemblies: {root}");
+        message($"  AspNetCoreApp assemblies: {aspNetCoreAppPath}");
+
+        var runtimeAssemblies = Directory.GetFiles(root, "*.dll");
+        var aspNetCoreAssemblies = Directory.GetFiles(aspNetCoreAppPath, "*.dll");
+        var appAssemblies = Directory.GetFiles(assemblyFolder, "*.dll");
+        string[] paths = [.. runtimeAssemblies, .. aspNetCoreAssemblies, .. appAssemblies];
+
+        var fundamentalsPackage = dependencyContext.RuntimeLibraries.SingleOrDefault(_ => _.Type == "package" && _.Name == "Cratis.Fundamentals");
+        if (fundamentalsPackage is not null)
+        {
+            var assetPaths = fundamentalsPackage.RuntimeAssemblyGroups
+                .SelectMany(_ => _.AssetPaths)
+                .ToArray();
+
+            var nugetCachePath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".nuget",
+                "packages");
+
+            var fullPath = Path.Combine(nugetCachePath, fundamentalsPackage.Path!, assetPaths[0]);
+            if (File.Exists(fullPath))
+            {
+                paths = [.. paths, fullPath];
+            }
+        }
+
+        var filtered = paths.Distinct(new FileNameComparer()).ToArray();
+
+        _assemblyResolver = new PathAssemblyResolver(filtered);
+#pragma warning disable CA2000 // Dispose objects before losing scope
+        _metadataLoadContext = new MetadataLoadContext(_assemblyResolver);
+#pragma warning restore CA2000 // Dispose objects before losing scope
+
+        AssemblyLoadContext.Default.Resolving += (_, name) =>
+            _assembliesByName[name.Name!] = _assemblyResolver.Resolve(_metadataLoadContext, name)!;
+
+        Assemblies = [.. dependencyContext.RuntimeLibraries
+                                        .Where(_ => _.Type.Equals("project"))
+                                        .Select(_ => _metadataLoadContext.LoadFromAssemblyPath(Path.Join(assemblyFolder, $"{_.Name}.dll")))
+                                        .Where(_ => _ is not null)
+                                        .Distinct()];
+
+        foreach (var loadedAssembly in _metadataLoadContext.GetAssemblies())
+        {
+            _assembliesByName[loadedAssembly.GetName().Name!] = loadedAssembly;
+        }
+
+        InitializeWellKnownTypes();
+
+        return true;
+    }
+
+    /// <summary>
+    /// Check if a type is a controller.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <returns>True if it is a controller, false if not.</returns>
+    public static bool IsController(this Type type)
+    {
+        try
+        {
+            return type.IsAssignableTo(_controllerBaseType);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Check if a type is an async enumerable.
+    /// </summary>
+    /// <param name="type">Type to check.</param>
+    /// <returns>True if it is an async enumerable, false if not.</returns>
+    public static bool IsAsyncEnumerable(this Type type) => type.IsAssignableTo(_asyncEnumerableType);
+
+    /// <summary>
+    /// Check if a type is observable.
+    /// </summary>
+    /// <param name="type">Type to check.</param>
+    /// <returns>True if it is observable, false if not.</returns>
+    public static bool IsSubject(this Type type) =>
+        (type.FullName?.StartsWith("System.Reactive.Subjects.ISubject`1") ?? false) ||
+        (type.FullName?.StartsWith("System.IObservable`1") ?? false);
+
+    /// <summary>
+    /// Check if a type is a task or a task of T.
+    /// </summary>
+    /// <param name="type">Type to check.</param>
+    /// <returns>True if it is a task, false if not.</returns>
+    public static bool IsTask(this Type type) =>
+        (type.FullName?.StartsWith(_taskType.FullName!) ?? false) ||
+        (type.IsGenericType && (type.GetGenericTypeDefinition().FullName?.StartsWith(typeof(Task<>).FullName!) ?? false));
+
+    /// <summary>
+    /// Check if a type is a String or not.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <returns>True if type is a string, false otherwise.</returns>
+    public static bool IsString(this Type type) => type == _stringType;
+
+    /// <summary>
+    /// Check if a type is assignable to a specific type.
+    /// </summary>
+    /// <param name="type">Type to check.</param>
+    /// <typeparam name="T">Type to check if is assignable to.</typeparam>
+    /// <returns>True if it is, false if not.</returns>
+    public static bool IsAssignableTo<T>(this Type type)
+    {
+        if (_assembliesByName.TryGetValue(typeof(T).Assembly.GetName().Name!, out var assembly))
+        {
+            return type.IsAssignableTo(assembly.GetType(typeof(T).FullName!));
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Check whether or not a <see cref="Type"/> is a known type in TypeScript.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <returns>True if it is known, false if not.</returns>
+    public static bool IsKnownType(this Type type)
+    {
+        if (type.IsDictionary())
+        {
+            return true;
+        }
+
+        if (type.IsConcept())
+        {
+            type = type.GetConceptValueType();
+        }
+
+        // Unwrap nullable types before checking the primitive map - Nullable<T> primitives
+        // should be treated as known types since they map to TypeScript primitives
+        if (type.IsGenericType && type.GetGenericTypeDefinition() == _nullableType)
+        {
+            type = type.GetGenericArguments()[0];
+        }
+
+        return type.FullName is not null && _primitiveTypeMap.ContainsKey(type.FullName);
+    }
+
+    /// <summary>
+    /// Check if a type needs an import statement.
+    /// </summary>
+    /// <param name="type">Type to check.</param>
+    /// <returns>True if it has, false if not.</returns>
+    public static bool HasModule(this Type type)
+    {
+        var targetType = type.GetTargetType();
+        return !string.IsNullOrEmpty(targetType.Module);
+    }
+
+    /// <summary>
+    /// Check if a type is a dictionary.
+    /// </summary>
+    /// <param name="type">Type to check.</param>
+    /// <returns>True if it is, false if not.</returns>
+    public static bool IsDictionary(this Type type)
+    {
+        if (type.IsGenericType && type.GetGenericTypeDefinition() == _dictionaryType)
+        {
+            return true;
+        }
+
+        return type.GetInterfaces().Any(i =>
+        {
+            if (!i.IsGenericType) return false;
+            try
+            {
+                return i.GetGenericTypeDefinition() == _dictionaryType;
+            }
+            catch
+            {
+                // GetGenericTypeDefinition can throw on some types
+                return false;
+            }
+        });
+    }
+
+    /// <summary>
+    /// Get the key type of a dictionary type.
+    /// </summary>
+    /// <param name="type">Dictionary type to get key type from.</param>
+    /// <returns>The key <see cref="Type"/>.</returns>
+    public static Type GetDictionaryKeyType(this Type type)
+    {
+        var dictionaryInterface = type.IsGenericType && type.GetGenericTypeDefinition() == _dictionaryType
+            ? type
+            : type.GetInterfaces().First(_ => _.IsGenericType && _.GetGenericTypeDefinition() == _dictionaryType);
+        return dictionaryInterface.GetGenericArguments()[0];
+    }
+
+    /// <summary>
+    /// Get the value type of a dictionary type.
+    /// </summary>
+    /// <param name="type">Dictionary type to get value type from.</param>
+    /// <returns>The value <see cref="Type"/>.</returns>
+    public static Type GetDictionaryValueType(this Type type)
+    {
+        var dictionaryInterface = type.IsGenericType && type.GetGenericTypeDefinition() == _dictionaryType
+            ? type
+            : type.GetInterfaces().First(_ => _.IsGenericType && _.GetGenericTypeDefinition() == _dictionaryType);
+        return dictionaryInterface.GetGenericArguments()[1];
+    }
+
+    /// <summary>
+    /// Get the TypeScript type string for the value type of a dictionary, handling collection value types
+    /// by converting them to TypeScript array syntax (e.g., <c>IList&lt;T&gt;</c> becomes <c>T[]</c>).
+    /// Non-collection, non-dictionary value types are resolved directly via <see cref="GetTargetType"/>.
+    /// </summary>
+    /// <param name="valueType">The dictionary value type.</param>
+    /// <returns>
+    /// The TypeScript type string: <c>T[]</c> when the value type is an enumerable collection,
+    /// or the plain target type name when the value type is a scalar.
+    /// </returns>
+    public static string GetDictionaryValueTypeString(this Type valueType) =>
+        valueType.GetDictionaryEffectiveValueType().GetTargetType().Type + (valueType.IsEnumerable() && !valueType.IsDictionary() ? "[]" : string.Empty);
+
+    /// <summary>
+    /// Resolve the effective element type for the value of a dictionary, unwrapping one level of collection
+    /// when the value type is an enumerable (e.g., <c>IList&lt;T&gt;</c> → <c>T</c>).
+    /// Non-collection value types are returned unchanged.
+    /// </summary>
+    /// <param name="valueType">The dictionary value type.</param>
+    /// <returns>The effective element type to use for proxy generation and type collection.</returns>
+    public static Type GetDictionaryEffectiveValueType(this Type valueType) =>
+        valueType.IsEnumerable() && !valueType.IsDictionary()
+            ? valueType.GetEnumerableElementType() ?? valueType
+            : valueType;
+
+    /// <summary>
+    /// Check if a type is a System type (i.e., its namespace is "System" or starts with "System.").
+    /// </summary>
+    /// <param name="type">Type to check.</param>
+    /// <returns>True if it is a System type, false if not.</returns>
+    public static bool IsSystemType(this Type type) =>
+        type.Namespace is not null &&
+        (type.Namespace == "System" || type.Namespace.StartsWith("System.", StringComparison.Ordinal));
+
+    /// <summary>
+    /// Check whether a type is a valid user-defined base type for TypeScript inheritance.
+    /// Returns <see langword="true"/> when the base type should produce an <c>extends</c> clause
+    /// in the generated TypeScript class. System.* types, primitives, excluded types, and types
+    /// from mapped assemblies are all excluded.
+    /// </summary>
+    /// <param name="type">The candidate base type to evaluate.</param>
+    /// <returns>True if the type should be used as a TypeScript base class, false otherwise.</returns>
+    public static bool IsValidInheritanceBaseType(this Type type) =>
+        !type.IsAPrimitiveType() && !type.IsSystemType() && !type.IsExcluded() && !type.IsFromMappedAssembly();
+
+    /// <summary>
+    /// Get property descriptors for a type, only including properties declared directly on the type.
+    /// </summary>
+    /// <param name="type">Type to get for.</param>
+    /// <returns>Collection of <see cref="PropertyDescriptor"/>.</returns>
+    public static IEnumerable<PropertyDescriptor> GetPropertyDescriptors(this Type type)
+    {
+        if (type.IsAPrimitiveType()) return [];
+
+        return type.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly).ToList().ConvertAll(_ => _.ToPropertyDescriptor());
+    }
+
+    /// <summary>
+    /// Get target type for a type.
+    /// </summary>
+    /// <param name="type">Type to get for.</param>
+    /// <returns>The <see cref="TargetType"/>.</returns>
+    public static TargetType GetTargetType(this Type type)
+    {
+        if (type.IsEnum)
+        {
+            return new(type, type.Name, "Number");
+        }
+
+        if (type.IsDictionary())
+        {
+            var keyType = type.GetDictionaryKeyType();
+            var valueType = type.GetDictionaryValueType();
+
+            var resolvedKeyType = keyType.IsConcept() ? keyType.GetConceptValueType() : keyType;
+            var keyTargetType = resolvedKeyType.IsEnum
+                ? new TargetType(resolvedKeyType, resolvedKeyType.Name, "Number")
+                : resolvedKeyType.FullName is not null && _primitiveTypeMap.TryGetValue(resolvedKeyType.FullName, out var primitiveKeyType)
+                    ? primitiveKeyType
+                    : new TargetType(resolvedKeyType, resolvedKeyType.Name, resolvedKeyType.Name);
+
+            var valueTypeStr = GetDictionaryValueTypeString(valueType);
+
+            if (keyTargetType.Type == "string")
+            {
+                return new(type, $"Record<string, {valueTypeStr}>", "Object", Final: true);
+            }
+
+            return new(type, $"ValueMap<{keyTargetType.Type}, {valueTypeStr}>", "ValueMap", Final: true);
+        }
+
+        if (type.IsConcept())
+        {
+            type = type.GetConceptValueType();
+        }
+
+        // Handle nullable types (Nullable<T>) by unwrapping and getting the target type of the underlying type
+        // IMPORTANT: Cannot use Nullable.GetUnderlyingType() with MetadataLoadContext types because it's a
+        // runtime reflection API that accesses private CLR implementation details. MetadataLoadContext types
+        // are metadata-only and not backed by runtime CLR types, so Nullable.GetUnderlyingType returns null.
+        // Instead, we use GetGenericArguments()[0] which works with metadata-only reflection.
+        if (type.IsGenericType && type.GetGenericTypeDefinition() == _nullableType)
+        {
+            var underlyingType = type.GetGenericArguments()[0];
+            return underlyingType.GetTargetType();
+        }
+
+        if (type.FullName is not null && _primitiveTypeMap.TryGetValue(type.FullName, out var value))
+        {
+            return value;
+        }
+
+        var typeName = type.Name;
+        var backtickIndex = typeName.IndexOf('`');
+        if (backtickIndex >= 0)
+        {
+            typeName = typeName[..backtickIndex];
+        }
+
+        if (_assemblyPackageMappings.TryGetValue(type.Assembly.GetName().Name!, out var packageName))
+        {
+            return new TargetType(type, typeName, typeName, packageName, FromPackage: true);
+        }
+
+        return new TargetType(type, typeName, typeName);
+    }
+
+    /// <summary>
+    /// Convert a <see cref="Type"/> to a <see cref="TypeDescriptor"/>.
+    /// </summary>
+    /// <param name="type">Type to convert.</param>
+    /// <param name="targetPath">The target path the proxies are generated to.</param>
+    /// <param name="segmentsToSkip">Number of segments to skip from the namespace when generating the output path.</param>
+    /// <returns>Converted <see cref="TypeDescriptor"/>.</returns>
+    public static TypeDescriptor ToTypeDescriptor(this Type type, string targetPath, int segmentsToSkip)
+    {
+        var typesInvolved = new List<Type>();
+
+        var properties = type.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly).ToList();
+        var propertyDescriptors = properties.ConvertAll(_ => _.ToPropertyDescriptor());
+        List<ImportStatement> imports = [];
+
+        foreach (var property in propertyDescriptors)
+        {
+            if (!property.OriginalType.IsKnownType())
+            {
+                property.CollectTypesInvolved(typesInvolved);
+            }
+            if (property.OriginalType.IsDictionary())
+            {
+                var keyType = property.OriginalType.GetDictionaryKeyType();
+                var valueType = property.OriginalType.GetDictionaryValueType();
+                var resolvedKeyType = keyType.IsConcept() ? keyType.GetConceptValueType() : keyType;
+                if (!resolvedKeyType.IsAPrimitiveType() && !resolvedKeyType.IsEnum)
+                {
+                    resolvedKeyType.CollectTypesInvolved(typesInvolved);
+                }
+
+                // If value type is a collection, collect the element type instead of the collection itself
+                var effectiveValueType = valueType.GetDictionaryEffectiveValueType();
+                if (!effectiveValueType.IsAPrimitiveType() && !effectiveValueType.IsConcept())
+                {
+                    effectiveValueType.CollectTypesInvolved(typesInvolved);
+                }
+
+                var resolvedKeyTargetType = resolvedKeyType.IsEnum
+                    ? new TargetType(resolvedKeyType, resolvedKeyType.Name, "Number")
+                    : resolvedKeyType.FullName is not null && _primitiveTypeMap.TryGetValue(resolvedKeyType.FullName, out var keyPrimitiveType)
+                        ? keyPrimitiveType
+                        : new TargetType(resolvedKeyType, resolvedKeyType.Name, resolvedKeyType.Name);
+                if (resolvedKeyTargetType.Type != "string")
+                {
+                    imports.Add(new ImportStatement(property.OriginalType, "ValueMap", "@cratis/fundamentals"));
+                }
+            }
+            if (!string.IsNullOrEmpty(property.Module))
+            {
+                imports.Add(new ImportStatement(property.OriginalType, property.Type, property.Module));
+            }
+        }
+
+        // Detect base type for TypeScript inheritance (skip system types and object)
+        string? baseTypeName = null;
+        if (type.BaseType is { } baseType && baseType.IsValidInheritanceBaseType())
+        {
+            baseTypeName = baseType.GetTargetType().Type;
+            baseType.CollectTypesInvolved(typesInvolved);
+        }
+
+        imports.AddRange(typesInvolved.GetImports(targetPath, type.ResolveTargetPath(segmentsToSkip), segmentsToSkip));
+
+        // For interface-typed properties, derivative types must be imported explicitly.
+        // They are from mapped assemblies and are excluded from typesInvolved collection,
+        // so they never reach GetImports(). Without this, derivative constructor names are
+        // emitted in @field(...) but have no corresponding import statements.
+        foreach (var pd in propertyDescriptors.Where(pd => !string.IsNullOrEmpty(pd.Derivatives)))
+        {
+            foreach (var derivativeType in pd.OriginalType.GetDerivativeTypes())
+            {
+                imports.Add(derivativeType.GetImportStatement(targetPath, type.ResolveTargetPath(segmentsToSkip), segmentsToSkip));
+            }
+        }
+
+        var derivativeConstructorNames = new HashSet<string>(
+            propertyDescriptors
+                .Where(pd => !string.IsNullOrEmpty(pd.Derivatives))
+                .SelectMany(pd => pd.Derivatives.Split(", ")));
+
+        imports = [.. imports
+                    .DistinctBy(_ => _.Type)
+                    .Where(_ =>
+                        (propertyDescriptors.Exists(pd => TypeNameIsReferenced(pd.Type, _.Type)) ||
+                         derivativeConstructorNames.Contains(_.Type) ||
+                         (!string.IsNullOrEmpty(baseTypeName) && _.Type == baseTypeName))
+                        && _.OriginalType != type
+                        && !_.OriginalType.IsAssignableToBaseType(type))];
+
+        var documentation = type.GetDocumentation();
+        var derivedTypeId = type.GetDerivedTypeId();
+
+        return new TypeDescriptor(
+            type,
+            type.GetTargetType().Type,
+            propertyDescriptors,
+            imports.ToOrderedImports(),
+            typesInvolved,
+            documentation,
+            derivedTypeId,
+            baseTypeName);
+    }
+
+    /// <summary>
+    /// Convert a <see cref="Type"/> to a <see cref="ModelDescriptor"/>.
+    /// </summary>
+    /// <param name="type">Type to convert.</param>
+    /// <returns>Converted <see cref="ModelDescriptor"/>.</returns>
+    public static ModelDescriptor ToModelDescriptor(this Type type)
+    {
+        // Unwrap ActionResult<T> or ActionResult (for controller-based queries/commands)
+        if (type.IsGenericType)
+        {
+            var genericTypeDefinition = type.GetGenericTypeDefinition();
+            if (genericTypeDefinition.FullName == "Microsoft.AspNetCore.Mvc.ActionResult`1")
+            {
+                type = type.GetGenericArguments()[0];
+            }
+        }
+
+        var isSubject = type.IsSubject();
+        if (isSubject)
+        {
+            type = type.GetSubjectElementType();
+        }
+        var isAsyncEnumerable = type.IsAsyncEnumerable();
+        if (isAsyncEnumerable)
+        {
+            type = type.GetAsyncEnumerableElementType();
+        }
+
+        var isEnumerable = type.IsEnumerable();
+        if (isEnumerable)
+        {
+            type = type.GetEnumerableElementType();
+        }
+
+        var targetType = type.GetTargetType();
+
+        return new(
+            type,
+            targetType.Type,
+            targetType.Constructor,
+            isEnumerable,
+            isSubject || isAsyncEnumerable,
+            Enumerable.Empty<ImportStatement>().ToOrderedImports());
+    }
+
+    /// <summary>
+    /// Convert a <see cref="Type"/> to a <see cref="EnumDescriptor"/>.
+    /// </summary>
+    /// <param name="type">Enum type to convert.</param>
+    /// <returns>Converted <see cref="EnumDescriptor"/>.</returns>
+    public static EnumDescriptor ToEnumDescriptor(this Type type)
+    {
+        var values = Enum.GetValuesAsUnderlyingType(type).Cast<int>();
+        var names = Enum.GetNames(type);
+        var members = values.Select((value, index) => new EnumMemberDescriptor(names[index], value)).ToArray();
+        var isFlags = type.IsFlagsEnum();
+        var documentation = type.GetDocumentation();
+        return new EnumDescriptor(type, type.Name, members, [], isFlags, documentation);
+    }
+
+    /// <summary>
+    /// Resolve the relative path for a type.
+    /// Namespace roots (configured via <see cref="SetNamespaceRoots"/>) take priority over
+    /// <paramref name="segmentsToSkip"/>: when the type's namespace begins with a root the root
+    /// prefix is stripped and the remainder becomes the folder path.
+    /// </summary>
+    /// <param name="type">Type to resolve for.</param>
+    /// <param name="segmentsToSkip">Number of segments to skip from the namespace when generating the output path.</param>
+    /// <returns>Resolved path.</returns>
+    public static string ResolveTargetPath(this Type type, int segmentsToSkip)
+    {
+        var ns = type.Namespace ?? string.Empty;
+
+        var matchingRoot = _namespaceRoots
+            .Where(root => ns == root.Namespace || ns.StartsWith(root.Namespace + ".", StringComparison.Ordinal))
+            .OrderByDescending(r => r.Namespace.Length)
+            .Cast<(string Namespace, string Folder)?>()
+            .FirstOrDefault();
+
+        if (matchingRoot is not null)
+        {
+            var (rootNs, folder) = matchingRoot.Value;
+            var remainder = ns == rootNs ? string.Empty : ns[(rootNs.Length + 1)..];
+            var subPath = string.IsNullOrEmpty(remainder)
+                ? string.Empty
+                : string.Join(Path.DirectorySeparatorChar, remainder.Split('.'));
+
+            if (string.IsNullOrEmpty(folder))
+            {
+                return string.IsNullOrEmpty(subPath) ? $"{Path.DirectorySeparatorChar}" : subPath;
+            }
+
+            return string.IsNullOrEmpty(subPath) ? folder : Path.Join(folder, subPath);
+        }
+
+        var stripped = ns.Replace(Globals.NamespacePrefix, string.Empty);
+        var path = string.Join(Path.DirectorySeparatorChar, stripped.Split('.').Skip(segmentsToSkip));
+        if (string.IsNullOrEmpty(path))
+        {
+            path = $"{Path.DirectorySeparatorChar}";
+        }
+
+        return path;
+    }
+
+    /// <summary>
+    /// Get imports from a collection of types.
+    /// </summary>
+    /// <param name="type">Type to get from.</param>
+    /// <param name="targetPath">The target path the proxies are generated to.</param>
+    /// <param name="relativePath">The relative path to work from.</param>
+    /// <param name="segmentsToSkip">Number of segments to skip from the namespace when generating the output path.</param>
+    /// <returns>An <see cref="ImportStatement"/>.</returns>
+    public static ImportStatement GetImportStatement(this Type type, string targetPath, string relativePath, int segmentsToSkip)
+    {
+        var targetType = type.GetTargetType();
+        var importPath = targetType.Module;
+        if (!targetType.FromPackage)
+        {
+            if (string.IsNullOrEmpty(importPath))
+            {
+                var fullPath = Path.Join(targetPath, relativePath);
+                var fullPathForType = Path.Join(targetPath, type.ResolveTargetPath(segmentsToSkip));
+                importPath = $"{Path.GetRelativePath(fullPath, fullPathForType)}/{type.Name}";
+            }
+
+            if (!importPath.StartsWith('.') && !importPath.StartsWith('/'))
+            {
+                importPath = $"./{importPath}";
+            }
+        }
+        return new ImportStatement(targetType.OriginalType, targetType.Type, importPath);
+    }
+
+    /// <summary>
+    /// Get imports from a collection of types.
+    /// </summary>
+    /// <param name="types">Types to get from.</param>
+    /// <param name="targetPath">The target path the proxies are generated to.</param>
+    /// <param name="relativePath">The relative path to work from.</param>
+    /// <param name="segmentsToSkip">Number of segments to skip from the namespace when generating the output path.</param>
+    /// <returns>A collection of <see cref="ImportStatement"/>.</returns>
+    public static IEnumerable<ImportStatement> GetImports(this IEnumerable<Type> types, string targetPath, string relativePath, int segmentsToSkip) =>
+        [.. types.Select(_ => _.GetImportStatement(targetPath, relativePath, segmentsToSkip))];
+
+    /// <summary>
+    /// Collect types involved for a property, recursively.
+    /// </summary>
+    /// <param name="property">Property to collect for.</param>
+    /// <param name="typesInvolved">Collected types involved.</param>
+    /// <remarks>It skips any types already added to the collection passed to it.</remarks>
+    public static void CollectTypesInvolved(this PropertyDescriptor property, IList<Type> typesInvolved)
+    {
+        if (property.OriginalType.IsDictionary())
+        {
+            var valueType = property.OriginalType.GetDictionaryValueType();
+
+            // If value type is a collection, collect the element type instead of the collection itself
+            var effectiveValueType = valueType.GetDictionaryEffectiveValueType();
+            if (!effectiveValueType.IsAPrimitiveType() && !effectiveValueType.IsConcept())
+            {
+                effectiveValueType.CollectTypesInvolved(typesInvolved);
+            }
+
+            return;
+        }
+
+        if (typesInvolved.Contains(property.OriginalType) || property.OriginalType.IsAPrimitiveType() || property.OriginalType.IsConcept() || property.OriginalType.IsKnownType() || property.OriginalType.IsFromMappedAssembly() || property.OriginalType.IsExcluded()) return;
+        typesInvolved.Add(property.OriginalType);
+        foreach (var derivativeType in property.OriginalType.GetDerivativeTypes())
+        {
+            derivativeType.CollectTypesInvolved(typesInvolved);
+        }
+
+        foreach (var subProperty in property.OriginalType.GetPropertyDescriptors().Where(_ => !_.OriginalType.IsKnownType() || _.OriginalType.IsDictionary()))
+        {
+            CollectTypesInvolved(subProperty, typesInvolved);
+        }
+    }
+
+    /// <summary>
+    /// Collect types involved for an parameter, recursively.
+    /// </summary>
+    /// <param name="parameter">Parameter to collect for.</param>
+    /// <param name="typesInvolved">Collected types involved.</param>
+    /// <remarks>It skips any types already added to the collection passed to it.</remarks>
+    public static void CollectTypesInvolved(this RequestParameterDescriptor parameter, IList<Type> typesInvolved)
+    {
+        if (typesInvolved.Contains(parameter.OriginalType) || parameter.OriginalType.IsKnownType() || parameter.OriginalType.IsFromMappedAssembly() || parameter.OriginalType.IsExcluded()) return;
+        typesInvolved.Add(parameter.OriginalType);
+        foreach (var subProperty in parameter.OriginalType.GetPropertyDescriptors().Where(_ => !_.OriginalType.IsKnownType() || _.OriginalType.IsDictionary()))
+        {
+            CollectTypesInvolved(subProperty, typesInvolved);
+        }
+    }
+
+    /// <summary>
+    /// Collect types involved for a type, recursively.
+    /// </summary>
+    /// <param name="type">Type to collect for.</param>
+    /// <param name="typesInvolved">Collected types involved.</param>
+    /// <remarks>It skips any types already added to the collection passed to it.</remarks>
+    public static void CollectTypesInvolved(this Type type, IList<Type> typesInvolved)
+    {
+        if (typesInvolved.Contains(type) || type.IsAPrimitiveType() || type.IsConcept() || type.IsKnownType() || type.IsFromMappedAssembly() || type.IsExcluded()) return;
+        typesInvolved.Add(type);
+
+        // Collect base type for TypeScript inheritance support (skip system types and object)
+        if (type.BaseType is { } baseType && baseType.IsValidInheritanceBaseType())
+        {
+            baseType.CollectTypesInvolved(typesInvolved);
+        }
+
+        foreach (var derivativeType in type.GetDerivativeTypes())
+        {
+            derivativeType.CollectTypesInvolved(typesInvolved);
+        }
+
+        foreach (var subProperty in type.GetPropertyDescriptors().Where(_ => !_.OriginalType.IsKnownType() || _.OriginalType.IsDictionary()))
+        {
+            CollectTypesInvolved(subProperty, typesInvolved);
+        }
+    }
+
+    /// <summary>
+    /// Check if a type is enumerable. Note that string is an IEnumerable, but in this case the string is excluded, as well as ExpandoObject.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <returns>True if type is enumerable, false if not an enumerable.</returns>
+    public static bool IsEnumerable(this Type type)
+    {
+        return !type.IsAPrimitiveType() && type != _expandoObjectType && !type.IsString() && _enumerableType.IsAssignableFrom(type);
+    }
+
+    /// <summary>
+    /// Check if a type is an enumerable of primitive or concept types.
+    /// Supports <see cref="IEnumerable{T}"/>, arrays and other collection types where the element type is primitive or concept.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <returns>True if type is an enumerable of primitives or concepts, false otherwise.</returns>
+    public static bool IsEnumerableOfPrimitiveOrConcept(this Type type)
+    {
+        if (!type.IsEnumerable()) return false;
+
+        var elementType = type.GetEnumerableElementType();
+        return elementType is not null && (elementType.IsAPrimitiveType() || elementType.IsConcept());
+    }
+
+    /// <summary>
+    /// Check if a type is a "primitive" type.  This is not just dot net primitives but basic types like string, decimal, datetime,
+    /// that are not classified as primitive types.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <returns>True if <see cref="Type"/> is a primitive type.</returns>
+    public static bool IsAPrimitiveType(this Type type)
+    {
+        return type.GetTypeInfo().IsPrimitive
+                || type.IsNullable() || (type.FullName is not null && _primitiveTypeMap.ContainsKey(type.FullName));
+    }
+
+    /// <summary>
+    /// Check if a type is nullable or not.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <returns>True if type is nullable, false if not.</returns>
+    public static bool IsNullable(this Type type)
+    {
+        while (!type.Equals(typeof(object)))
+        {
+            if (type.GetTypeInfo().IsGenericType &&
+               type.GetGenericTypeDefinition() == _nullableType)
+            {
+                return true;
+            }
+
+            if (type.BaseType is null) break;
+
+            type = type.BaseType;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Gets the element type of an enumerable.
+    /// </summary>
+    /// <param name="enumerableType">The <see cref="Type">type of the enumerable</see>.</param>
+    /// <returns>Enumerable element <see cref="Type"/>.</returns>
+    /// <remarks>
+    /// https://stackoverflow.com/questions/906499/getting-type-t-from-ienumerablet.
+    /// </remarks>
+    public static Type GetEnumerableElementType(this Type enumerableType)
+    {
+        if (enumerableType.IsArray)
+        {
+            return enumerableType.GetElementType()!;
+        }
+
+        if (enumerableType.IsGenericType && enumerableType.GetGenericTypeDefinition() == _genericEnumerableType)
+        {
+            return enumerableType.GetGenericArguments()[0];
+        }
+
+        return enumerableType.GetInterfaces()
+            .Where(t => t.IsGenericType &&
+                t.GetGenericTypeDefinition() == _genericEnumerableType)
+            .Select(t => t.GenericTypeArguments[0]).FirstOrDefault()!;
+    }
+
+    /// <summary>
+    /// Gets the element type of a System.Reactive.Subjects.ISubject{T}.
+    /// </summary>
+    /// <param name="subjectType">The <see cref="Type"/> to get from.</param>
+    /// <returns>The element type.</returns>
+    public static Type GetSubjectElementType(this Type subjectType)
+    {
+        if (subjectType.IsGenericType && subjectType.IsSubject())
+        {
+            return subjectType.GetGenericArguments()[0];
+        }
+
+        return subjectType.GetInterfaces()
+            .Where(t => t.IsGenericType &&
+                t.GetGenericTypeDefinition().Name.StartsWith("ISubject`1"))
+            .Select(t => t.GenericTypeArguments[0]).FirstOrDefault()!;
+    }
+
+    /// <summary>
+    /// Gets the element type of an <see cref="IAsyncEnumerable{T}"/>.
+    /// </summary>
+    /// <param name="asyncEnumerableType">The <see cref="Type"/> to get from.</param>
+    /// <returns>The element type.</returns>
+    public static Type GetAsyncEnumerableElementType(this Type asyncEnumerableType)
+    {
+        if (asyncEnumerableType.IsGenericType && asyncEnumerableType.GetGenericTypeDefinition() == _asyncEnumerableType)
+        {
+            return asyncEnumerableType.GetGenericArguments()[0];
+        }
+
+        return asyncEnumerableType.GetInterfaces()
+            .Where(t => t.IsGenericType &&
+                t.GetGenericTypeDefinition() == _asyncEnumerableType)
+            .Select(t => t.GenericTypeArguments[0]).FirstOrDefault()!;
+    }
+
+    /// <summary>
+    /// Check if a type derives from an open generic type.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <param name="openGenericType">Open generic <see cref="Type"/> to check for.</param>
+    /// <returns>True if type matches the open generic <see cref="Type"/>.</returns>
+    public static bool IsDerivedFromOpenGeneric(this Type type, Type openGenericType)
+    {
+        var typeToCheck = type;
+        while (typeToCheck != null && typeToCheck != typeof(object))
+        {
+            var currentType = typeToCheck.GetTypeInfo().IsGenericType ? typeToCheck.GetGenericTypeDefinition() : typeToCheck;
+            if (openGenericType == currentType)
+                return true;
+
+            typeToCheck = typeToCheck.GetTypeInfo().BaseType;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Check if a type is a concept or not.
+    /// </summary>
+    /// <param name="objectType"><see cref="Type"/> to check.</param>
+    /// <returns>True if type is a concept, false if not.</returns>
+    public static bool IsConcept(this Type objectType)
+    {
+        // First try direct type comparison (works when using MetadataLoadContext)
+        if (objectType.IsDerivedFromOpenGeneric(_conceptType))
+        {
+            return true;
+        }
+
+        // Fallback: Check by type name for runtime types when MetadataLoadContext isn't initialized
+        // This handles cases where tests use runtime types directly without Initialize()
+        var typeToCheck = objectType;
+        while (typeToCheck != null && typeToCheck != typeof(object))
+        {
+            if (typeToCheck.IsGenericType)
+            {
+                var genericTypeDef = typeToCheck.GetGenericTypeDefinition();
+                if (genericTypeDef.FullName == "Cratis.Concepts.ConceptAs`1")
+                {
+                    return true;
+                }
+            }
+
+            typeToCheck = typeToCheck.BaseType;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Get the type of the value inside a concept.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to get value type from.</param>
+    /// <returns>The type of the concept value.</returns>
+    public static Type GetConceptValueType(this Type type)
+    {
+        return ConceptMap.GetConceptValueType(type);
+    }
+
+    /// <summary>
+    /// Check if a type implements an open generic type.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <param name="openGenericType">Open generic <see cref="Type"/> to check for.</param>
+    /// <returns>True if type implements the open generic <see cref="Type"/>.</returns>
+    public static bool ImplementsOpenGeneric(this Type type, Type openGenericType)
+    {
+        var openGenericTypeInfo = openGenericType.GetTypeInfo();
+        var typeInfo = type.GetTypeInfo();
+
+        return typeInfo.GetInterfaces()
+            .Any(i => i.GetTypeInfo().IsGenericType && i.GetTypeInfo().GetGenericTypeDefinition().GetTypeInfo() == openGenericTypeInfo);
+    }
+
+    /// <summary>
+    /// Check if a type implements IEnumerable.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <returns>True if type implements IEnumerable, false if not.</returns>
+    public static bool ImplementsEnumerable(this Type type) =>
+        type.ImplementsOpenGeneric(_genericEnumerableType) || (type.IsGenericType && type.GetGenericTypeDefinition() == _genericEnumerableType);
+
+    /// <summary>
+    /// Check if a type implements IOneOf from the OneOf namespace.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <returns>True if type implements IOneOf, false if not.</returns>
+    public static bool IsOneOf(this Type type)
+    {
+        return type.GetInterfaces().Any(i =>
+            i.FullName == "OneOf.IOneOf" ||
+            (i.Namespace == "OneOf" && i.Name == "IOneOf"));
+    }
+
+    /// <summary>
+    /// Get the derived type identifier for a type if it has a <c>DerivedTypeAttribute</c>.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <returns>The derived type identifier string, or null if the type is not decorated.</returns>
+    public static string? GetDerivedTypeId(this Type type)
+    {
+        var attr = type.GetCustomAttributesData()
+            .FirstOrDefault(a => a.AttributeType.FullName == "Cratis.Serialization.DerivedTypeAttribute");
+
+        if (attr is null) return null;
+
+        return attr.ConstructorArguments.Count > 0
+            ? attr.ConstructorArguments[0].Value?.ToString()
+            : null;
+    }
+
+    /// <summary>
+    /// Get all non-abstract types that derive from or implement the given type and carry a <c>DerivedTypeAttribute</c>.
+    /// </summary>
+    /// <param name="baseType">Base type to find derivatives of.</param>
+    /// <returns>Collection of derivative types.</returns>
+    public static IEnumerable<Type> GetDerivativeTypes(this Type baseType)
+    {
+        if (baseType.IsAPrimitiveType() || baseType.IsConcept() || baseType.IsEnum)
+        {
+            return [];
+        }
+
+        var assembliesToSearch = Assemblies.Any()
+            ? Assemblies
+            : AppDomain.CurrentDomain.GetAssemblies().Where(a => !a.IsDynamic);
+
+        return assembliesToSearch
+            .SelectMany(a =>
+            {
+                try
+                {
+                    return a.GetTypes();
+                }
+                catch (ReflectionTypeLoadException ex)
+                {
+                    return ex.Types.Where(t => t is not null).Cast<Type>();
+                }
+            })
+            .Where(t => t != baseType &&
+                        !t.IsAbstract &&
+                        !t.IsInterface &&
+                        t.GetDerivedTypeId() is not null &&
+                        t.IsAssignableToBaseType(baseType));
+    }
+
+    /// <summary>
+    /// Check if a type is a well-known type that should be ignored as a response type.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to check.</param>
+    /// <returns>True if the type is a well-known type to be ignored, false otherwise.</returns>
+    public static bool IsWellKnownType(this Type type) =>
+        type.FullName is not null && _wellKnownTypeNames.Contains(type.FullName);
+
+    /// <summary>
+    /// Get the best type from a tuple by selecting either a ConceptAs implementation or a primitive type.
+    /// </summary>
+    /// <param name="type">Tuple <see cref="Type"/> to inspect.</param>
+    /// <returns>The best type found, or the original tuple type if none match the criteria.</returns>
+    public static Type GetBestTupleType(this Type type)
+    {
+        if (!type.IsGenericType || !(type.FullName?.StartsWith("System.ValueTuple") ?? false))
+        {
+            return type;
+        }
+
+        var genericArguments = type.GetGenericArguments().Where(t => !t.IsWellKnownType()).ToArray();
+        if (genericArguments.Length == 0)
+        {
+            return type;
+        }
+
+        var conceptType = genericArguments.FirstOrDefault(t => t.IsConcept());
+        if (conceptType is not null)
+        {
+            return conceptType;
+        }
+
+        var primitiveType = genericArguments.FirstOrDefault(t => t.IsAPrimitiveType());
+        return primitiveType ?? genericArguments[0];
+    }
+
+    /// <summary>
+    /// Get the best response type from a OneOf type by examining all alternatives.
+    /// If an alternative is a tuple, applies tuple type extraction logic.
+    /// </summary>
+    /// <param name="type">OneOf <see cref="Type"/> to inspect.</param>
+    /// <returns>The best response type found, or null if no suitable type is found.</returns>
+    public static Type? GetBestOneOfResponseType(this Type type)
+    {
+        if (!type.IsOneOf())
+        {
+            return null;
+        }
+
+        var genericArguments = type.GetGenericArguments();
+        var candidateTypes = new List<Type>();
+
+        foreach (var arg in genericArguments)
+        {
+            var unwrappedType = UnwrapType(arg);
+            if (unwrappedType?.IsWellKnownType() == false)
+            {
+                candidateTypes.Add(unwrappedType);
+            }
+        }
+
+        var conceptType = candidateTypes.Find(t => t.IsConcept());
+        if (conceptType is not null)
+        {
+            return conceptType;
+        }
+
+        var primitiveType = candidateTypes.Find(t => t.IsAPrimitiveType());
+        return primitiveType ?? candidateTypes.FirstOrDefault();
+    }
+
+    /// <summary>
+    /// Unwrap a type to get the best response type candidate.
+    /// Handles tuples and OneOf types recursively.
+    /// </summary>
+    /// <param name="type"><see cref="Type"/> to unwrap.</param>
+    /// <returns>The unwrapped type, or null if the type should be skipped.</returns>
+    static Type? UnwrapType(Type type)
+    {
+        if (type.IsGenericType && (type.FullName?.StartsWith("System.ValueTuple") ?? false))
+        {
+            return type.GetBestTupleType();
+        }
+
+        if (type.IsOneOf())
+        {
+            return type.GetBestOneOfResponseType();
+        }
+
+        return type;
+    }
+
+#pragma warning disable MA0009 // Add regex evaluation timeout
+    static bool TypeNameIsReferenced(string propertyType, string importTypeName) =>
+        propertyType == importTypeName ||
+        Regex.IsMatch(propertyType, $@"\b{Regex.Escape(importTypeName)}\b");
+#pragma warning restore MA0009 // Add regex evaluation timeout
+
+    static void InitializeWellKnownTypes()
+    {
+        var assembly = _metadataLoadContext!.CoreAssembly!;
+        _nullableType = assembly.GetType(typeof(Nullable<>).FullName!)!;
+        _expandoObjectType = assembly.GetType(typeof(ExpandoObject).FullName!)!;
+        _stringType = assembly.GetType(typeof(string).FullName!)!;
+        _enumerableType = assembly.GetType(typeof(IEnumerable).FullName!)!;
+        _genericEnumerableType = assembly.GetType(typeof(IEnumerable<>).FullName!)!;
+        _asyncEnumerableType = assembly.GetType(typeof(IAsyncEnumerable<>).FullName!)!;
+        _dictionaryType = assembly.GetType(typeof(IDictionary<,>).FullName!)!;
+        _taskType = assembly.GetType(typeof(Task).FullName!)!;
+        _voidType = assembly.GetType(typeof(void).FullName!)!;
+
+        try
+        {
+            var fundamentals = _metadataLoadContext.LoadFromAssemblyName("Cratis.Fundamentals");
+            _conceptType = fundamentals.GetType("Cratis.Concepts.ConceptAs`1")!;
+        }
+        catch
+        {
+            Console.WriteLine("  Could not load Cratis.Fundamentals, concepts will not be supported");
+        }
+
+        var aspNetCore = _metadataLoadContext.LoadFromAssemblyName("Microsoft.AspNetCore.Mvc.Core");
+        _controllerBaseType = aspNetCore.GetType("Microsoft.AspNetCore.Mvc.ControllerBase")!;
+    }
+
+    /// <summary>
+    /// Match a namespace string against a glob pattern where <c>*</c> matches any sequence of characters.
+    /// </summary>
+    /// <param name="ns">Namespace to test.</param>
+    /// <param name="pattern">Glob pattern (may contain one or more <c>*</c> wildcards).</param>
+    /// <returns><see langword="true"/> if the namespace matches the pattern.</returns>
+    static bool MatchesGlobPattern(string ns, string pattern)
+    {
+        if (!pattern.Contains('*')) return ns == pattern;
+
+        var parts = pattern.Split('*');
+        var index = 0;
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var part = parts[i];
+            if (part.Length == 0) continue;
+
+            var found = ns.IndexOf(part, index, StringComparison.Ordinal);
+            if (found < 0) return false;
+
+            // First segment must match at position 0 (pattern must start from the beginning unless leading *)
+            if (i == 0 && found != 0) return false;
+
+            index = found + part.Length;
+        }
+
+        // If the pattern does not end with *, the namespace must be fully consumed
+        return pattern.EndsWith('*') || index == ns.Length;
+    }
+
+    static bool IsAssignableToBaseType(this Type type, Type baseType)
+    {
+        var baseFullName = baseType.FullName;
+        if (string.IsNullOrEmpty(baseFullName)) return false;
+
+        if (type.GetInterfaces().Any(i => i.FullName == baseFullName)) return true;
+
+        var current = type.BaseType;
+        while (current is not null && current.FullName != typeof(object).FullName)
+        {
+            if (current.FullName == baseFullName) return true;
+            current = current.BaseType;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Type used when no ConceptAs from Fundamentals is available.
+    /// </summary>
+    sealed record NoConcept();
+}

@@ -1,0 +1,30 @@
+// Copyright (c) Cratis. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+
+using VerifyCS = Cratis.Arc.CodeAnalysis.Specs.Testing.AnalyzerVerifier<Cratis.Arc.CodeAnalysis.ReadModelAnalyzer>;
+
+namespace Cratis.Arc.CodeAnalysis.for_ReadModelAnalyzer.when_validating_incorrect_query_method_signature;
+
+public class and_query_returns_different_type : Specification
+{
+    Exception _result;
+
+    async Task Because() => _result = await Catch.Exception(async () => await VerifyCS.VerifyAnalyzerAsync(@"
+using Cratis.Arc.Queries.ModelBound;
+
+namespace TestNamespace
+{
+    public record OtherType(int Value);
+    
+    [ReadModel]
+    public record TestReadModel(int Id, string Name)
+    {
+        public static {|#0:OtherType GetOther(int id)|} => new(42);
+    }
+}",
+                VerifyCS.Diagnostic("ARC0001")
+                    .WithLocation(0)
+                    .WithArguments("GetOther", "TestReadModel", "TestNamespace.OtherType")));
+
+    [Fact] void should_report_diagnostic() => _result.ShouldBeNull();
+}

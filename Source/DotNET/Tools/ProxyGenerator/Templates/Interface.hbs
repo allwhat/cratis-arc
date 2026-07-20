@@ -1,0 +1,19 @@
+/*---------------------------------------------------------------------------------------------
+ *  **DO NOT EDIT** - This file is an automatically generated file.
+ *--------------------------------------------------------------------------------------------*/
+
+/* eslint-disable sort-imports */
+// eslint-disable-next-line header/header
+{{#Imports}}
+import { {{{Type}}} } from '{{Module}}';
+{{/Imports}}
+
+export interface {{Name}} {
+    {{#Properties}}
+    {{#if IsEnumerable}}
+    {{camelcase Name}}: {{{Type}}}[];
+    {{else}}
+    {{camelcase Name}}: {{{Type}}};
+    {{/if}}
+    {{/Properties}}
+}
